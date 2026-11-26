@@ -1271,8 +1271,10 @@ impl McpServer {
             // at t — returned, labelled superseded, so the chain is
             // visible without ever reading as current. A record the
             // chain pass promotes to a hit leaves the near-miss list.
-            let held_ids: std::collections::HashSet<String> =
-                hits.iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
+            let held_ids: std::collections::HashSet<String> = hits
+                .iter()
+                .map(|r| r["id"].as_str().unwrap_or("").to_string())
+                .collect();
             for e in &self.index.entries {
                 if held_ids.contains(&e.id) || e.superseded_at.is_none() {
                     continue;
@@ -1351,7 +1353,7 @@ impl McpServer {
                 .index
                 .entries
                 .iter()
-                .find(|x| x.id == sid && entry_held_at(x, t) == false)
+                .find(|x| x.id == sid && !entry_held_at(x, t))
             else {
                 return false;
             };
@@ -2626,7 +2628,10 @@ mod tests {
         );
         let ids = search_ids(&resp);
         assert_eq!(ids.len(), 2, "{:?}", ids);
-        let a = ids.iter().find(|(id, _)| id.ends_with("100-worker-old.md")).unwrap();
+        let a = ids
+            .iter()
+            .find(|(id, _)| id.ends_with("100-worker-old.md"))
+            .unwrap();
         assert_eq!(a.1, "superseded");
         let results = &resp["result"]["structuredContent"]["results"];
         let a_json = results
@@ -2647,7 +2652,12 @@ mod tests {
             serde_json::json!({"query": "sprocket", "as_of": "9999999999"}),
         );
         let ids = search_ids(&resp);
-        assert!(ids.iter().any(|(id, _)| id.ends_with("300-worker-future.md")), "{:?}", ids);
+        assert!(
+            ids.iter()
+                .any(|(id, _)| id.ends_with("300-worker-future.md")),
+            "{:?}",
+            ids
+        );
         // A malformed as_of is refused, never guessed.
         let resp = call(
             &mut srv,
@@ -2739,7 +2749,11 @@ mod tests {
         let sc = &resp["result"]["structuredContent"];
         let hit = &sc["results"][0];
         let explain = hit["explain"].as_str().unwrap();
-        assert!(explain.contains("matched all 1 query tokens"), "{}", explain);
+        assert!(
+            explain.contains("matched all 1 query tokens"),
+            "{}",
+            explain
+        );
         assert!(
             explain.contains("label filter: content_label=sfw passes general-only clearance"),
             "{}",
@@ -2762,7 +2776,10 @@ mod tests {
             .find(|n| n["id"].as_str().unwrap().ends_with("300-worker-future.md"))
             .unwrap();
         assert!(
-            f["reason"].as_str().unwrap().contains("valid_from is 9999999999"),
+            f["reason"]
+                .as_str()
+                .unwrap()
+                .contains("valid_from is 9999999999"),
             "{}",
             f["reason"]
         );
@@ -2776,7 +2793,14 @@ mod tests {
         assert_eq!(sc["results"].as_array().unwrap().len(), 0);
         let near = sc["near_misses"].as_array().unwrap();
         assert!(!near.is_empty());
-        assert!(near[0]["id"].as_str().unwrap().ends_with("200-worker-new.md"), "{:?}", near);
+        assert!(
+            near[0]["id"]
+                .as_str()
+                .unwrap()
+                .ends_with("200-worker-new.md"),
+            "{:?}",
+            near
+        );
         assert_eq!(
             near[0]["reason"],
             "token match: missing 1 of 2 query tokens: zzznotpresent"

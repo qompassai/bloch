@@ -4250,7 +4250,10 @@ mod tests {
             parse_valid_from("2025-01-01T00:00:00Z"),
             Some(1_735_689_600)
         );
-        assert_eq!(parse_iso8601_utc(&iso8601_utc(1_735_689_600)), Some(1_735_689_600));
+        assert_eq!(
+            parse_iso8601_utc(&iso8601_utc(1_735_689_600)),
+            Some(1_735_689_600)
+        );
         // An empty temporal block renders nothing and parses empty:
         // label-only records are byte-identical to before.
         assert_eq!(temporal_frontmatter_lines(&TemporalStamp::default()), "");
@@ -4280,7 +4283,10 @@ mod tests {
         assert!(parse_temporal_frontmatter(&deep).supersedes.is_empty());
         // Empty list items are dropped, order preserved.
         let parsed = parse_temporal_frontmatter("supersedes: a.md,, b.md ,\n");
-        assert_eq!(parsed.supersedes, vec!["a.md".to_string(), "b.md".to_string()]);
+        assert_eq!(
+            parsed.supersedes,
+            vec!["a.md".to_string(), "b.md".to_string()]
+        );
     }
 
     #[test]

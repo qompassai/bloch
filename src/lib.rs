@@ -2952,9 +2952,7 @@ pub fn read_supersessions(root: &Path) -> Vec<Supersession> {
 /// failed promotion is inert, and a retry may append a duplicate
 /// (the first effective line per record wins; duplicates agree on
 /// the successor by construction of the promote gate).
-pub fn effective_supersessions(
-    root: &Path,
-) -> std::collections::HashMap<String, (String, i64)> {
+pub fn effective_supersessions(root: &Path) -> std::collections::HashMap<String, (String, i64)> {
     let archive_dir = root.join(".ai").join("memory").join("archive");
     let mut map: std::collections::HashMap<String, (String, i64)> =
         std::collections::HashMap::new();
@@ -3753,7 +3751,13 @@ mod tests {
 
     /// Write a labelled inbox candidate; returns nothing. `extra` is
     /// spliced into the frontmatter (temporal lines).
-    fn write_candidate(mem_dir: &std::path::Path, name: &str, label: &str, extra: &str, body: &str) {
+    fn write_candidate(
+        mem_dir: &std::path::Path,
+        name: &str,
+        label: &str,
+        extra: &str,
+        body: &str,
+    ) {
         fs::write(
             mem_dir.join("inbox").join(name),
             format!(
@@ -3816,7 +3820,11 @@ mod tests {
         );
         let err = memory_promote(&root, "300-agent-c.md", "decisions.md").unwrap_err();
         let msg = format!("{}", err);
-        assert!(msg.contains("supersede_target_already_superseded"), "{}", msg);
+        assert!(
+            msg.contains("supersede_target_already_superseded"),
+            "{}",
+            msg
+        );
         assert!(msg.contains("200-agent-b.md"), "{}", msg);
         // Refusal is total: C is still in the inbox, nothing archived.
         assert!(mem_dir.join("inbox").join("300-agent-c.md").exists());
@@ -3901,15 +3909,21 @@ mod tests {
         )
         .unwrap();
         memory_promote(&root, "200-agent-new.md", "lessons.md").unwrap();
-        let old_text = fs::read_to_string(mem_dir.join("archive").join("100-agent-old.md")).unwrap();
+        let old_text =
+            fs::read_to_string(mem_dir.join("archive").join("100-agent-old.md")).unwrap();
         let old_stamp = parse_label_frontmatter(&old_text, Lane::Restricted);
         assert_eq!(old_stamp.content_label, ContentLabel::Nsfw);
         assert_eq!(old_stamp.origin_lane, Lane::Restricted);
-        let new_text = fs::read_to_string(mem_dir.join("archive").join("200-agent-new.md")).unwrap();
+        let new_text =
+            fs::read_to_string(mem_dir.join("archive").join("200-agent-new.md")).unwrap();
         let new_stamp = parse_label_frontmatter(&new_text, Lane::Restricted);
         assert_eq!(new_stamp.content_label, ContentLabel::Sfw);
         let ledger = fs::read_to_string(supersessions_path(&root)).unwrap();
-        assert!(!ledger.contains("nsfw") && !ledger.contains("sfw"), "{}", ledger);
+        assert!(
+            !ledger.contains("nsfw") && !ledger.contains("sfw"),
+            "{}",
+            ledger
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -723,13 +723,108 @@ fn text_matches(haystack: &str, tokens: &[String]) -> bool {
     tokens.iter().all(|t| lc.contains(t.as_str()))
 }
 
+/// The query tokens absent from the haystack (the token check's own
+/// arithmetic — explain strings are built from this, never invented
+/// after the fact).
+fn missing_tokens(haystack: &str, tokens: &[String]) -> Vec<String> {
+    let lc = haystack.to_ascii_lowercase();
+    tokens
+        .iter()
+        .filter(|t| !lc.contains(t.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Why a record held at `t` counts as a hit, stated from the checks
+/// it actually passed, in decision-path order.
+fn explain_hit(e: &MemoryEntry, tokens: &[String], clearance: Clearance, t: i64) -> String {
+    let label_part = match clearance {
+        Clearance::All => "label filter: none (caller clearance is all)".to_string(),
+        Clearance::GeneralOnly => format!(
+            "label filter: content_label={} passes general-only clearance",
+            e.label.content_label.as_str()
+        ),
+    };
+    let start_part = if let Some(vf) = e.temporal.valid_from {
+        format!("valid from {}", vf)
+    } else if let Some(b) = entry_birth(e) {
+        format!("in effect from record birth {}", b)
+    } else {
+        "no start constraint".to_string()
+    };
+    let sup_part = match e.superseded_at {
+        Some(at) => format!("; superseded at {} (after t={})", at, t),
+        None => "; not superseded".to_string(),
+    };
+    format!(
+        "matched all {} query tokens (substring match over title, repo, path, text); {}; held at t={}: {}{}",
+        tokens.len(),
+        label_part,
+        t,
+        start_part,
+        sup_part
+    )
+}
+
+/// Why a chain-included superseded record is present: history for a
+/// held record, explicitly NOT current.
+fn explain_chain_hit(e: &MemoryEntry, tokens: &[String], clearance: Clearance, t: i64) -> String {
+    let label_part = match clearance {
+        Clearance::All => "label filter: none (caller clearance is all)".to_string(),
+        Clearance::GeneralOnly => format!(
+            "label filter: content_label={} passes general-only clearance",
+            e.label.content_label.as_str()
+        ),
+    };
+    format!(
+        "matched all {} query tokens (substring match over title, repo, path, text); {}; superseded at {} by {} — included as supersession-chain history for a record held at t={}; NOT current",
+        tokens.len(),
+        label_part,
+        e.superseded_at.unwrap_or_default(),
+        successor_id(e).unwrap_or_default(),
+        t
+    )
+}
+
+/// The temporal reason an entry is not held at `t`, from the same
+/// arithmetic `entry_held_at` runs.
+fn explain_not_held(e: &MemoryEntry, t: i64) -> String {
+    if let Some(vf) = e.temporal.valid_from {
+        if vf > t {
+            return format!("not yet in effect at t={}: valid_from is {}", t, vf);
+        }
+    } else if let Some(b) = entry_birth(e) {
+        if b > t {
+            return format!("not yet in effect at t={}: record birth is {}", t, b);
+        }
+    }
+    if let Some(at) = e.superseded_at {
+        if at <= t {
+            return format!(
+                "superseded at {} by {}; not held at t={}",
+                at,
+                successor_id(e).unwrap_or_default(),
+                t
+            );
+        }
+    }
+    format!("not held at t={}", t)
+}
+
 /// One memory_search hit. `temporal_status` is `current` for a
 /// record held at the search's as-of time; a chain-included record
 /// carries `superseded` plus its successor id and supersession
 /// epoch, so a superseded record is never presented as current.
-fn search_hit_json(e: &MemoryEntry, tokens: &[String], temporal_status: &str) -> serde_json::Value {
+/// `explain` states the decision-path reasons the record is here.
+fn search_hit_json(
+    e: &MemoryEntry,
+    tokens: &[String],
+    temporal_status: &str,
+    explain: String,
+) -> serde_json::Value {
     let mut hit = serde_json::json!({
         "content_label": e.label.content_label.as_str(),
+        "explain": explain,
         "id": e.id,
         "origin_lane": e.label.origin_lane.as_str(),
         "repo": e.repo,
@@ -749,6 +844,20 @@ fn search_hit_json(e: &MemoryEntry, tokens: &[String], temporal_status: &str) ->
         hit["superseded_at"] = serde_json::json!(e.superseded_at);
     }
     hit
+}
+
+/// A record the search considered and excluded, with the reason
+/// recorded at the exact check that excluded it. `class` orders the
+/// report: 0 token miss (closest first), 1 temporal, 2 state
+/// filter, 3 repo filter. Label-filter exclusions never appear
+/// here — for a general-only caller they are aggregate-only (the
+/// caller must not learn which nsfw records exist), and a cleared
+/// caller has none.
+struct NearMiss {
+    class: u8,
+    id: String,
+    missing: usize,
+    reason: String,
 }
 
 fn snippet(text: &str, tokens: &[String]) -> String {
@@ -795,7 +904,7 @@ pub fn tool_definitions() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "memory_search",
-            "description": "Read. Cross-repo search over indexed .ai/memory entries, lane-filtered server-side (nsfw hidden from general-only callers). Temporal: current records only by default (superseded hidden); as_of reconstructs what held then, chain entries labelled superseded.",
+            "description": "Read. Cross-repo search over indexed .ai/memory entries, lane-filtered server-side (nsfw hidden from general-only callers). Temporal: current records only by default (superseded hidden); as_of reconstructs what held then, chain entries labelled superseded. Explain: every hit carries an explain string from the actual decision path; near_misses lists considered-but-excluded records with the reason the excluding check recorded (label-filter exclusions are count-only — a general-only caller never learns which nsfw records exist).",
             "inputSchema": obj(serde_json::json!({
                 "query": s("Search text (all tokens match)."),
                 "repo": s("Repo filter"),
@@ -1072,44 +1181,91 @@ impl McpServer {
             None => None,
         };
         let t = as_of.unwrap_or_else(now_epoch);
-        let mut results = Vec::new();
+        // The scan runs over the whole index (walker-bounded) rather
+        // than stopping at the result limit, so the explain counts
+        // below are complete; hits are truncated to the limit after.
+        // Every exclusion records its reason at the check that made
+        // it, in decision-path order: label, repo, state, temporal,
+        // tokens. Label exclusions are counted only — a general-only
+        // caller never learns which nsfw records exist (the same
+        // rule outcome_list keeps).
+        let mut hits: Vec<serde_json::Value> = Vec::new();
+        let mut near: Vec<NearMiss> = Vec::new();
+        let mut label_hidden: usize = 0;
         for e in &self.index.entries {
             if !clearance.can_see(e.label.content_label) {
+                label_hidden += 1;
                 continue;
             }
             if let Some(r) = &repo_filter {
                 if &e.repo != r {
+                    near.push(NearMiss {
+                        class: 3,
+                        id: e.id.clone(),
+                        missing: 0,
+                        reason: format!(
+                            "repo filter: record is in repo '{}', filter asked for '{}'",
+                            e.repo, r
+                        ),
+                    });
                     continue;
                 }
             }
             if let Some(s) = &state_filter {
                 if &e.state != s {
+                    near.push(NearMiss {
+                        class: 2,
+                        id: e.id.clone(),
+                        missing: 0,
+                        reason: format!(
+                            "state filter: record state is '{}', filter asked for '{}'",
+                            e.state, s
+                        ),
+                    });
                     continue;
                 }
             }
             if !entry_held_at(e, t) {
+                near.push(NearMiss {
+                    class: 1,
+                    id: e.id.clone(),
+                    missing: 0,
+                    reason: explain_not_held(e, t),
+                });
                 continue;
             }
             let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
-            if !text_matches(&hay, &tokens) {
+            let missing = missing_tokens(&hay, &tokens);
+            if !missing.is_empty() {
+                near.push(NearMiss {
+                    class: 0,
+                    id: e.id.clone(),
+                    missing: missing.len(),
+                    reason: format!(
+                        "token match: missing {} of {} query tokens: {}",
+                        missing.len(),
+                        tokens.len(),
+                        missing.join(", ")
+                    ),
+                });
                 continue;
             }
-            results.push(search_hit_json(e, &tokens, "current"));
-            if results.len() >= limit {
-                break;
-            }
+            hits.push(search_hit_json(
+                e,
+                &tokens,
+                "current",
+                explain_hit(e, &tokens, clearance, t),
+            ));
         }
-        if as_of.is_some() && results.len() < limit {
+        if as_of.is_some() {
             // Chain inclusion: a superseded record whose chain leads
             // to a record held at t is part of that record's history
             // at t — returned, labelled superseded, so the chain is
-            // visible without ever reading as current.
+            // visible without ever reading as current. A record the
+            // chain pass promotes to a hit leaves the near-miss list.
             let held_ids: std::collections::HashSet<String> =
-                results.iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
+                hits.iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
             for e in &self.index.entries {
-                if results.len() >= limit {
-                    break;
-                }
                 if held_ids.contains(&e.id) || e.superseded_at.is_none() {
                     continue;
                 }
@@ -1131,11 +1287,35 @@ impl McpServer {
                     continue;
                 }
                 if self.chain_reaches_held(e, t, &held_ids) {
-                    results.push(search_hit_json(e, &tokens, "superseded"));
+                    near.retain(|n| n.id != e.id);
+                    hits.push(search_hit_json(
+                        e,
+                        &tokens,
+                        "superseded",
+                        explain_chain_hit(e, &tokens, clearance, t),
+                    ));
                 }
             }
         }
-        Ok(serde_json::json!({"results": results}))
+        hits.truncate(limit);
+        near.sort_by(|a, b| {
+            a.class
+                .cmp(&b.class)
+                .then(a.missing.cmp(&b.missing))
+                .then(a.id.cmp(&b.id))
+        });
+        let near_total = near.len();
+        let near_misses: Vec<serde_json::Value> = near
+            .into_iter()
+            .take(20)
+            .map(|n| serde_json::json!({"id": n.id, "reason": n.reason}))
+            .collect();
+        Ok(serde_json::json!({
+            "label_filter_hidden_count": label_hidden,
+            "near_miss_count": near_total,
+            "near_misses": near_misses,
+            "results": hits,
+        }))
     }
 
     /// Follow an entry's supersession chain (successor links, depth
@@ -2492,6 +2672,108 @@ mod tests {
         assert_eq!(ids.len(), 1, "{:?}", ids);
         assert!(ids[0].0.ends_with("200-worker-new.md"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_search_explain_reasons() {
+        // Validation: hits explain themselves from the decision
+        // path, and each exclusion class names its check.
+        let (mut srv, base) = temporal_server();
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket"}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        let hit = &sc["results"][0];
+        let explain = hit["explain"].as_str().unwrap();
+        assert!(explain.contains("matched all 1 query tokens"), "{}", explain);
+        assert!(
+            explain.contains("label filter: content_label=sfw passes general-only clearance"),
+            "{}",
+            explain
+        );
+        assert!(explain.contains("held at t="), "{}", explain);
+        // The superseded record's near-miss reason names the
+        // supersession and its successor; the future record's
+        // names its valid_from.
+        let near = sc["near_misses"].as_array().unwrap();
+        let a = near
+            .iter()
+            .find(|n| n["id"].as_str().unwrap().ends_with("100-worker-old.md"))
+            .unwrap();
+        let reason = a["reason"].as_str().unwrap();
+        assert!(reason.starts_with("superseded at 250 by "), "{}", reason);
+        assert!(reason.contains("200-worker-new.md"), "{}", reason);
+        let f = near
+            .iter()
+            .find(|n| n["id"].as_str().unwrap().ends_with("300-worker-future.md"))
+            .unwrap();
+        assert!(
+            f["reason"].as_str().unwrap().contains("valid_from is 9999999999"),
+            "{}",
+            f["reason"]
+        );
+        // Token near-miss: fewest-missing first, missing named.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket zzznotpresent"}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["results"].as_array().unwrap().len(), 0);
+        let near = sc["near_misses"].as_array().unwrap();
+        assert!(!near.is_empty());
+        assert!(near[0]["id"].as_str().unwrap().ends_with("200-worker-new.md"), "{:?}", near);
+        assert_eq!(
+            near[0]["reason"],
+            "token match: missing 1 of 2 query tokens: zzznotpresent"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_search_explain_label_filter_is_aggregate_only() {
+        // Adversarial: a general-only caller learns THAT the label
+        // filter hid records (and which filter), never WHICH
+        // records — no nsfw entry id appears in results or
+        // near-misses. A cleared caller has no hidden count.
+        let fx = fixture();
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "widget sprocket"}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        let hidden = sc["label_filter_hidden_count"].as_u64().unwrap();
+        assert!(hidden >= 1, "{}", sc);
+        for n in sc["near_misses"].as_array().unwrap() {
+            assert_ne!(
+                n["id"], "repo_b:.ai/memory/lessons.md",
+                "label-hidden record leaked into near-misses"
+            );
+        }
+        for r in sc["results"].as_array().unwrap() {
+            assert_ne!(r["content_label"], "nsfw");
+        }
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "widget sprocket", "clearance": "all"}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["label_filter_hidden_count"], 0);
+        let hit = &sc["results"][0];
+        assert!(
+            hit["explain"]
+                .as_str()
+                .unwrap()
+                .contains("label filter: none (caller clearance is all)"),
+            "{}",
+            hit["explain"]
+        );
+        let _ = fs::remove_dir_all(&fx.base);
     }
 
     #[test]

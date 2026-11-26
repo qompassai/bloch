@@ -47,3 +47,9 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "1"
 scip = "0.10.0"
 protobuf = "3.7.2"
+# Signed audit log (src/audit.rs): SHA-256 names each audited record
+# by hash (never by raw id) and Ed25519 signs every entry. Admitted
+# under the same exception as rmcp above — a gate mechanism the tree
+# must not hand-roll.
+sha2 = "0.10"
+ed25519-dalek = "2"

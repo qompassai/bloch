@@ -65,6 +65,9 @@ pub enum BlochError {
 /// Result type for bloch operations.
 pub type Result<T> = std::result::Result<T, BlochError>;
 
+/// Signed audit log for gate acts (promote, reclassification):
+/// append-only JSONL, Ed25519-signed, records named by hash only.
+pub mod audit;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
@@ -3004,20 +3007,44 @@ fn append_supersessions(root: &Path, file: &str, targets: &[String]) -> Result<(
 /// resolution (the candidate's `supersedes:` targets must be archived
 /// records, and an already-superseded target fails closed unless the
 /// candidate names the chain's current head as well).
-pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
+/// The read-only gate pass for a promotion: every check
+/// [`memory_promote`] runs before it writes anything, factored out
+/// so the MCP server can pre-check an act before writing its audit
+/// entry. An audit entry is never written for an act the gates were
+/// known to refuse, and an audit failure must fail the act — the
+/// entry can only be ordered correctly if the gate outcome is known
+/// before the act runs. Gate outcomes cannot diverge between the
+/// pre-check and the act: both call this one function.
+#[derive(Debug)]
+pub enum PromoteGate {
+    /// All gates pass; carries what the write phase needs.
+    Pass {
+        /// The candidate's full inbox content.
+        content: String,
+        /// Validated supersession targets (may be empty).
+        supersede_targets: Vec<String>,
+    },
+    /// A gate refuses; carries the exact error the act returns.
+    Refuse(BlochError),
+}
+
+/// Run the promotion gates as reads only: target and file-name
+/// shape, the D-1030 birth gate, the SPEC §9 lane wall, and
+/// supersession resolution.
+pub fn promote_gate(root: &Path, file: &str, target: &str) -> Result<PromoteGate> {
     const ALLOWED: &[&str] = &["decisions.md", "patterns.md", "current.md", "lessons.md"];
     if !ALLOWED.contains(&target) {
-        return Err(BlochError::GitFailed(format!(
+        return Ok(PromoteGate::Refuse(BlochError::GitFailed(format!(
             "invalid target '{}': must be one of {}",
             target,
             ALLOWED.join(", ")
-        )));
+        ))));
     }
     if file.contains('/') || file.contains('\\') || file.starts_with('.') {
-        return Err(BlochError::InvalidPath(format!(
+        return Ok(PromoteGate::Refuse(BlochError::InvalidPath(format!(
             "invalid inbox file name '{}'",
             file
-        )));
+        ))));
     }
     let mem_dir = root.join(".ai").join("memory");
     let src = mem_dir.join("inbox").join(file);
@@ -3031,11 +3058,11 @@ pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
     // move. Refusal leaves the inbox entry and the target untouched.
     let missing = missing_birth_labels(&content);
     if !missing.is_empty() {
-        return Err(BlochError::GitFailed(format!(
+        return Ok(PromoteGate::Refuse(BlochError::GitFailed(format!(
             "unlabeled_candidate: promotion of '{}' refused — missing birth metadata: {}. Label the candidate via memory_propose before promotion.",
             file,
             missing.join(", ")
-        )));
+        ))));
     }
 
     // Lane wall (SPEC §9): the birth gate proves the candidate carries
@@ -3052,10 +3079,10 @@ pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
     let target_lane = repo_lane(root);
     let stamp = parse_label_frontmatter(&content, target_lane);
     if target_lane == Lane::General && stamp.content_label == ContentLabel::Nsfw {
-        return Err(BlochError::GitFailed(
+        return Ok(PromoteGate::Refuse(BlochError::GitFailed(
             "lane_wall_refusal: nsfw-labeled content may not be promoted into a general-lane repo"
                 .to_string(),
-        ));
+        )));
     }
 
     // Supersession (temporal fact model): the candidate's declared
@@ -3080,37 +3107,56 @@ pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
                 continue;
             }
             if target_name == file {
-                return Err(BlochError::GitFailed(
+                return Ok(PromoteGate::Refuse(BlochError::GitFailed(
                     "supersede_self_refused: a record may not supersede itself".to_string(),
-                ));
+                )));
             }
             if target_name.contains('/')
                 || target_name.contains('\\')
                 || target_name.starts_with('.')
                 || !target_name.ends_with(".md")
             {
-                return Err(BlochError::GitFailed(format!(
+                return Ok(PromoteGate::Refuse(BlochError::GitFailed(format!(
                     "supersede_target_invalid: '{}' is not a plain record file name",
                     target_name
-                )));
+                ))));
             }
             if !mem_dir.join("archive").join(target_name).is_file() {
-                return Err(BlochError::GitFailed(format!(
+                return Ok(PromoteGate::Refuse(BlochError::GitFailed(format!(
                     "supersede_target_not_found: no archived record '{}' in this repo",
                     target_name
-                )));
+                ))));
             }
             if let Some((head, _)) = effective.get(target_name) {
                 if !temporal.supersedes.iter().any(|t| t == head) {
-                    return Err(BlochError::GitFailed(format!(
+                    return Ok(PromoteGate::Refuse(BlochError::GitFailed(format!(
                         "supersede_target_already_superseded: '{}' is already superseded by '{}'; name '{}' in supersedes to extend the chain explicitly",
                         target_name, head, head
-                    )));
+                    ))));
                 }
             }
             supersede_targets.push(target_name.clone());
         }
     }
+    Ok(PromoteGate::Pass {
+        content,
+        supersede_targets,
+    })
+}
+
+/// Promote an inbox candidate into a curated file and archive it.
+/// All refusal decisions come from [`promote_gate`]; this function
+/// performs only the writes of an act the gates have passed.
+pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
+    let (content, supersede_targets) = match promote_gate(root, file, target)? {
+        PromoteGate::Pass {
+            content,
+            supersede_targets,
+        } => (content, supersede_targets),
+        PromoteGate::Refuse(e) => return Err(e),
+    };
+    let mem_dir = root.join(".ai").join("memory");
+    let src = mem_dir.join("inbox").join(file);
     // The ledger append goes first: a ledger line is inert until the
     // successor's archive file exists (see effective_supersessions),
     // so a promotion that fails below leaves no phantom supersession,

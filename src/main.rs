@@ -118,6 +118,24 @@ enum Command {
         /// Outcome store file (BL-1): append-only JSONL outcome records
         #[arg(long)]
         outcomes: Option<PathBuf>,
+        /// Signed audit log file: Ed25519-signed entries for gate
+        /// acts (promote, reclassification); key beside the log
+        #[arg(long)]
+        audit: Option<PathBuf>,
+    },
+    /// Audit-log operations (the signed gate-act log)
+    Audit {
+        #[command(subcommand)]
+        op: AuditOp,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum AuditOp {
+    /// Verify every signature in an audit log against its public key
+    Verify {
+        /// Audit log file (its `.pub` key file must sit beside it)
+        log: PathBuf,
     },
 }
 
@@ -615,6 +633,7 @@ fn main() {
         ideas,
         board,
         outcomes,
+        audit,
     }) = &args.command
     {
         let roots = if roots.is_empty() {
@@ -623,6 +642,7 @@ fn main() {
             roots.clone()
         };
         let config = bloch::server::ServerConfig {
+            audit_path: audit.clone(),
             board_path: board.clone(),
             ideas_path: ideas.clone(),
             leases_path: leases.clone(),
@@ -633,6 +653,27 @@ fn main() {
         if let Err(e) = bloch::server::serve_stdio(config) {
             eprintln!("bloch: error: {}", e);
             std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(Command::Audit { op }) = &args.command {
+        match op {
+            AuditOp::Verify { log } => match bloch::audit::verify_audit_log(log) {
+                Ok(n) => {
+                    let pub_hex = bloch::audit::audit_public_key_hex(log).unwrap_or_default();
+                    println!(
+                        "audit log {}: {} entries verified (public key {})",
+                        log.display(),
+                        n,
+                        pub_hex
+                    );
+                }
+                Err(e) => {
+                    eprintln!("bloch: error: {}", e);
+                    std::process::exit(1);
+                }
+            },
         }
         return;
     }

@@ -31,6 +31,7 @@ use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
+use crate::audit::{append_audit, ACT_PROMOTE, ACT_RECLASSIFY};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord};
 use crate::roadmap::{
     attempt_history, decide_content_label, label_frontmatter, now_epoch, parse_label_frontmatter,
@@ -38,7 +39,8 @@ use crate::roadmap::{
     roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt, TaskStatus, TemporalStamp,
 };
 use crate::{
-    effective_supersessions, memory_inbox, memory_promote, run_git, BlochError, Result,
+    effective_supersessions, memory_inbox, memory_promote, promote_gate, run_git, BlochError,
+    PromoteGate, Result,
 };
 
 /// Maximum bytes accepted for one JSON-RPC line. The bound itself
@@ -154,6 +156,12 @@ pub fn parse_policy(text: &str) -> AppaPolicy {
 /// policy / ideas-register / board files.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Signed audit log for gate acts (promote, reclassification):
+    /// append-only JSONL, Ed25519-signed, records named by SHA-256
+    /// of their id only. Signing key lives beside the log
+    /// (`<log>.key`, 0600, generated on first use). When unset, gate
+    /// acts proceed unaudited (pre-audit behaviour).
+    pub audit_path: Option<PathBuf>,
     /// Progress-board file (TRACKER.md) used to order rollups.
     pub board_path: Option<PathBuf>,
     /// Idea register file (IDEAS.md) for idea_lookup / idea_register.
@@ -945,7 +953,7 @@ pub fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "memory_promote",
-            "description": "Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence.",
+            "description": "Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. When an audit log is configured (serve --audit), promotions and reclassifications are recorded as Ed25519-signed audit entries (record named by SHA-256 of its id, never the raw id) before the act; an audit write failure fails the act (audit_write_failed).",
             "inputSchema": obj(serde_json::json!({
                 "repo": s("Repo"),
                 "file": s("Inbox file."),
@@ -1584,7 +1592,48 @@ impl McpServer {
                 re_evidence,
                 body
             );
+            // Audit before the act: the reclassification entry is
+            // appended before the rewrite lands, and an audit write
+            // failure fails the reclassification itself.
+            if let Some(audit_path) = &self.config.audit_path {
+                let inbox_id = format!("{}:.ai/memory/inbox/{}", repo.name, file);
+                append_audit(
+                    audit_path,
+                    ACT_RECLASSIFY,
+                    &promoter,
+                    &repo.name,
+                    &inbox_id,
+                    Some(stamp.content_label.as_str()),
+                    Some(target_label.as_str()),
+                )
+                .map_err(|e| format!("audit_write_failed: {}", e))?;
+            }
             std::fs::write(&inbox_path, rewritten).map_err(|e| format!("write_failed: {}", e))?;
+        }
+        if let Some(audit_path) = &self.config.audit_path {
+            // Pre-check the promotion with the same read-only gate
+            // pass the act itself runs (promote_gate): a known
+            // refusal returns unaudited, byte-identical to the
+            // refusal the act would have produced. Only a passing
+            // act earns an entry — appended before the act, so an
+            // audit write failure fails the promotion.
+            match promote_gate(&repo.root, &file, &to) {
+                Ok(PromoteGate::Pass { .. }) => {}
+                Ok(PromoteGate::Refuse(e)) | Err(e) => {
+                    return Err(format!("promote_failed: {}", e));
+                }
+            }
+            let archive_id = format!("{}:.ai/memory/archive/{}", repo.name, file);
+            append_audit(
+                audit_path,
+                ACT_PROMOTE,
+                &promoter,
+                &repo.name,
+                &archive_id,
+                None,
+                None,
+            )
+            .map_err(|e| format!("audit_write_failed: {}", e))?;
         }
         let msg =
             memory_promote(&repo.root, &file, &to).map_err(|e| format!("promote_failed: {}", e))?;
@@ -2277,6 +2326,7 @@ mod tests {
         let policy_path = fx.base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            audit_path: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
             leases_path: None,
@@ -2515,6 +2565,7 @@ mod tests {
         )
         .unwrap();
         let srv = McpServer::new(ServerConfig {
+            audit_path: None,
             board_path: None,
             ideas_path: None,
             leases_path: None,
@@ -2636,6 +2687,7 @@ mod tests {
         )
         .unwrap();
         let mut srv = McpServer::new(ServerConfig {
+            audit_path: None,
             board_path: None,
             ideas_path: None,
             leases_path: None,
@@ -2899,6 +2951,174 @@ mod tests {
         let patterns =
             fs::read_to_string(fx.repo_a.join(".ai").join("memory").join("patterns.md")).unwrap();
         assert!(patterns.contains("sprocket gate passed"));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// A server over the standard fixture with an audit log wired.
+    fn audited_server(fx: &Fixture, audit_path: PathBuf) -> McpServer {
+        let policy_path = fx.base.join("appa.toml");
+        fs::write(&policy_path, policy_text()).unwrap();
+        McpServer::new(ServerConfig {
+            audit_path: Some(audit_path),
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: None,
+            roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn promote_and_reclassify_write_signed_audit_entries() {
+        let fx = fixture();
+        let log = fx.base.join("audit.jsonl");
+        let mut srv = audited_server(&fx, log.clone());
+        // Promote: one signed entry, record named by hash only.
+        let resp = call(
+            &mut srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-1", "topic": "gate-finding",
+                "content": "the sprocket gate passed at generation 3",
+                "generation": 3
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let fname = resp["result"]["structuredContent"]["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        assert_eq!(crate::audit::verify_audit_log(&log).unwrap(), 1);
+        let text = fs::read_to_string(&log).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(entry["act"], "promote");
+        assert_eq!(entry["actor"], "pax");
+        assert_eq!(entry["repo"], "repo_a");
+        let archive_id = format!("repo_a:.ai/memory/archive/{}", fname);
+        assert_eq!(
+            entry["record_sha256"],
+            crate::audit::record_id_hash(&archive_id)
+        );
+        assert!(!text.contains(&archive_id), "raw id in audit log");
+        assert!(!text.contains(&fname), "record file name in audit log");
+        // Reclassify + promote: two more entries, reclassify first,
+        // carrying the label transition.
+        let inbox_b = fx.repo_b.join(".ai").join("memory").join("inbox");
+        fs::create_dir_all(&inbox_b).unwrap();
+        fs::create_dir_all(fx.repo_b.join("evidence")).unwrap();
+        fs::write(fx.repo_b.join("evidence").join("review.txt"), "reviewed\n").unwrap();
+        fs::write(
+            inbox_b.join("1700000003-worker-planted.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n\nadult scene lesson draft",
+        )
+        .unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_b", "file": "1700000003-worker-planted.md", "to": "lessons.md",
+                "promoter": "owner", "evidence": "evidence/review.txt",
+                "reclassify_to": "sfw", "reclassify_evidence": "owner re-review"
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        assert_eq!(crate::audit::verify_audit_log(&log).unwrap(), 3);
+        let text = fs::read_to_string(&log).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[1]["act"], "reclassify");
+        assert_eq!(lines[1]["from_label"], "nsfw");
+        assert_eq!(lines[1]["to_label"], "sfw");
+        assert_eq!(lines[2]["act"], "promote");
+        assert!(!text.contains("1700000003-worker-planted.md"));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn audit_write_failure_fails_the_act() {
+        // Adversarial: the audit path lives under a regular file,
+        // so the key/log can never be created. The promotion must
+        // fail with audit_write_failed and nothing may move.
+        let fx = fixture();
+        let blocker = fx.base.join("blocker");
+        fs::write(&blocker, "not a directory\n").unwrap();
+        let log = blocker.join("audit.jsonl");
+        let mut srv = audited_server(&fx, log);
+        let resp = call(
+            &mut srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-1", "topic": "gate-finding",
+                "content": "the sprocket gate passed at generation 3",
+                "generation": 3
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let fname = resp["result"]["structuredContent"]["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(is_error(&resp));
+        assert!(
+            result_text(&resp).contains("audit_write_failed"),
+            "{}",
+            result_text(&resp)
+        );
+        // The act did not happen: candidate still in the inbox,
+        // nothing archived, nothing in the curated file.
+        let mem = fx.repo_a.join(".ai").join("memory");
+        assert!(mem.join("inbox").join(&fname).exists());
+        assert!(!mem.join("archive").join(&fname).exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn gate_refused_promotion_is_not_audited() {
+        // Adversarial: an act the gates refuse (lane wall) must
+        // leave NO audit entry — the log records acts, not attempts
+        // the gate pass already knew would fail.
+        let fx = fixture();
+        let log = fx.base.join("audit.jsonl");
+        let mut srv = audited_server(&fx, log.clone());
+        let inbox = fx.repo_a.join(".ai").join("memory").join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(
+            inbox.join("1700000002-worker-planted.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n\nadult scene lesson",
+        )
+        .unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": "1700000002-worker-planted.md", "to": "lessons.md",
+                "promoter": "owner", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(is_error(&resp));
+        assert!(result_text(&resp).contains("lane_wall_refusal"));
+        assert!(!log.exists(), "refused act was audited");
         let _ = fs::remove_dir_all(&fx.base);
     }
 

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Temporal fact model for fleet memory (semantics adapted from
+  writerslogic/warm, Apache-2.0): a record may carry `valid_from`
+  and `supersedes` birth frontmatter; promotion resolves
+  supersession deterministically into an append-only
+  `.ai/memory/supersessions.jsonl` ledger — superseding an
+  already-superseded target fails closed
+  (`supersede_target_already_superseded`) unless the candidate also
+  names the chain head. `memory_search` defaults to records held
+  now; `as_of` reconstructs what held at a time, with superseded
+  chain members labelled superseded, never presented as current.
+  Supersession never touches labels: every view reads each record's
+  own birth stamp.
+- Explain for `memory_search`: every hit carries an `explain`
+  string computed from the search's actual decision path, and
+  `near_misses` lists considered-but-excluded records with the
+  reason recorded at the check that excluded them (token misses
+  name the missing tokens; temporal exclusions name the
+  supersession or the valid_from). Label-filter exclusions are
+  aggregate-only (`label_filter_hidden_count`): a general-only
+  caller never learns which nsfw records exist.
+- Signed audit log for gate acts (serve flag `--audit`, verified
+  by `bloch audit verify`): promotions and reclassifications
+  append Ed25519-signed JSONL entries naming the record by the
+  SHA-256 of its id — never the raw id. The signing key lives
+  beside the log (`<log>.key`, 0600, generated on first use;
+  `<log>.pub` for verification). Entries are appended before the
+  act, after the act's gates are pre-checked with the same
+  read-only pass the act runs (`promote_gate`), and an audit write
+  failure fails the act (`audit_write_failed`).
+
 ## [1.0.0] - 2026-11-15
 
 ### Added

@@ -2889,6 +2889,108 @@ pub fn memory_inbox(root: &Path, agent: &str, topic: &str, content: &str) -> Res
     Ok(fname)
 }
 
+/// One supersession ledger line: `record` was superseded by
+/// `superseded_by` (both record file names in the same repo) at
+/// `at_epoch`. The ledger is the append-only JSONL file
+/// `.ai/memory/supersessions.jsonl` — files stay canonical, as with
+/// the outcome store and the idea register.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Supersession {
+    /// Epoch seconds at which the superseding promotion completed.
+    pub at_epoch: i64,
+    /// The superseded record's file name.
+    pub record: String,
+    /// The successor record's file name.
+    pub superseded_by: String,
+}
+
+/// Path of a repo's supersession ledger.
+pub fn supersessions_path(root: &Path) -> std::path::PathBuf {
+    root.join(".ai").join("memory").join("supersessions.jsonl")
+}
+
+/// Read a repo's supersession ledger. A missing ledger is an empty
+/// history (every record predates the temporal model). Malformed
+/// lines are skipped — the ledger is evidence, and a torn final line
+/// must not wedge reads; promotion re-derives effectiveness from the
+/// files themselves (see `effective_supersessions`).
+pub fn read_supersessions(root: &Path) -> Vec<Supersession> {
+    let text = match std::fs::read_to_string(supersessions_path(root)) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            let (Some(record), Some(by)) = (
+                v.get("record").and_then(|x| x.as_str()),
+                v.get("superseded_by").and_then(|x| x.as_str()),
+            ) else {
+                continue;
+            };
+            out.push(Supersession {
+                at_epoch: v.get("at_epoch").and_then(|x| x.as_i64()).unwrap_or(0),
+                record: record.to_string(),
+                superseded_by: by.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// The effective supersession map of a repo: record file name →
+/// (successor file name, epoch). A ledger line takes effect only
+/// when the successor's archive file exists — i.e. the superseding
+/// promotion actually completed — so a ledger line orphaned by a
+/// failed promotion is inert, and a retry may append a duplicate
+/// (the first effective line per record wins; duplicates agree on
+/// the successor by construction of the promote gate).
+pub fn effective_supersessions(
+    root: &Path,
+) -> std::collections::HashMap<String, (String, i64)> {
+    let archive_dir = root.join(".ai").join("memory").join("archive");
+    let mut map: std::collections::HashMap<String, (String, i64)> =
+        std::collections::HashMap::new();
+    for line in read_supersessions(root) {
+        if map.contains_key(&line.record) {
+            continue;
+        }
+        if archive_dir.join(&line.superseded_by).is_file() {
+            map.insert(line.record, (line.superseded_by, line.at_epoch));
+        }
+    }
+    map
+}
+
+/// Append supersession lines for `targets`, superseded by `file`,
+/// stamped at the current epoch. Called by `memory_promote` as part
+/// of the promotion act itself.
+fn append_supersessions(root: &Path, file: &str, targets: &[String]) -> Result<()> {
+    use std::io::Write as _;
+    let path = supersessions_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let at_epoch = now_epoch();
+    for target in targets {
+        let line = serde_json::json!({
+            "at_epoch": at_epoch,
+            "record": target,
+            "superseded_by": file,
+        });
+        writeln!(f, "{}", line)?;
+    }
+    Ok(())
+}
+
 /// Promote an inbox entry to a curated memory file.
 /// Appends inbox/<file> content to .ai/memory/<target>, then moves the
 /// inbox file to .ai/memory/archive/.
@@ -2898,7 +3000,10 @@ pub fn memory_inbox(root: &Path, agent: &str, topic: &str, content: &str) -> Res
 /// Gates, in order: the D-1030 birth-metadata gate (the candidate must
 /// carry parseable origin_lane + content_label from birth), then the
 /// SPEC §9 lane wall (a candidate whose effective label is nsfw may
-/// not be promoted into a general-lane repo).
+/// not be promoted into a general-lane repo), then supersession
+/// resolution (the candidate's `supersedes:` targets must be archived
+/// records, and an already-superseded target fails closed unless the
+/// candidate names the chain's current head as well).
 pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
     const ALLOWED: &[&str] = &["decisions.md", "patterns.md", "current.md", "lessons.md"];
     if !ALLOWED.contains(&target) {
@@ -2951,6 +3056,69 @@ pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
             "lane_wall_refusal: nsfw-labeled content may not be promoted into a general-lane repo"
                 .to_string(),
         ));
+    }
+
+    // Supersession (temporal fact model): the candidate's declared
+    // `supersedes:` targets are resolved HERE, in the same act as the
+    // promotion — never at propose time, never by a later sweep.
+    // Every check is a read, run before anything is written:
+    // - a target must be a plain record file name and must exist as
+    //   an archived (already promoted) record in this repo;
+    // - a target that is already superseded fails closed
+    //   (`supersede_target_already_superseded`) unless the candidate
+    //   also names the current head of the chain — the chain must be
+    //   made explicit, never silently forked;
+    // - supersession never touches labels: the candidate passed the
+    //   birth gate and the wall above with its OWN stamp, and the
+    //   target keeps its own stamp in every view.
+    let temporal = parse_temporal_frontmatter(&content);
+    let mut supersede_targets: Vec<String> = Vec::new();
+    if !temporal.supersedes.is_empty() {
+        let effective = effective_supersessions(root);
+        for target_name in &temporal.supersedes {
+            if supersede_targets.contains(target_name) {
+                continue;
+            }
+            if target_name == file {
+                return Err(BlochError::GitFailed(
+                    "supersede_self_refused: a record may not supersede itself".to_string(),
+                ));
+            }
+            if target_name.contains('/')
+                || target_name.contains('\\')
+                || target_name.starts_with('.')
+                || !target_name.ends_with(".md")
+            {
+                return Err(BlochError::GitFailed(format!(
+                    "supersede_target_invalid: '{}' is not a plain record file name",
+                    target_name
+                )));
+            }
+            if !mem_dir.join("archive").join(target_name).is_file() {
+                return Err(BlochError::GitFailed(format!(
+                    "supersede_target_not_found: no archived record '{}' in this repo",
+                    target_name
+                )));
+            }
+            if let Some((head, _)) = effective.get(target_name) {
+                if !temporal.supersedes.iter().any(|t| t == head) {
+                    return Err(BlochError::GitFailed(format!(
+                        "supersede_target_already_superseded: '{}' is already superseded by '{}'; name '{}' in supersedes to extend the chain explicitly",
+                        target_name, head, head
+                    )));
+                }
+            }
+            supersede_targets.push(target_name.clone());
+        }
+    }
+    // The ledger append goes first: a ledger line is inert until the
+    // successor's archive file exists (see effective_supersessions),
+    // so a promotion that fails below leaves no phantom supersession,
+    // and the rename that completes the promotion makes the
+    // supersession effective in the same act — there is no window in
+    // which both records read as current.
+    if !supersede_targets.is_empty() {
+        append_supersessions(root, file, &supersede_targets)?;
     }
 
     let dest = mem_dir.join(target);
@@ -3534,6 +3702,168 @@ mod tests {
         assert!(msg.contains("unlabeled_candidate"), "{}", msg);
         assert!(msg.contains("content_label"), "{}", msg);
         assert!(mem_dir.join("inbox").join("124-agent-garbled.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Write a labelled inbox candidate; returns nothing. `extra` is
+    /// spliced into the frontmatter (temporal lines).
+    fn write_candidate(mem_dir: &std::path::Path, name: &str, label: &str, extra: &str, body: &str) {
+        fs::write(
+            mem_dir.join("inbox").join(name),
+            format!(
+                "---\norigin_lane: general\ncontent_label: {}\nevidence: unit test\n{}---\n\n{}",
+                label, extra, body
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn memory_promote_supersession_happy_path() {
+        // Validation: A promotes; B promotes superseding A; the
+        // ledger names A -> B and the effective map agrees. Neither
+        // record is deleted: A stays in archive, B joins it.
+        let root = tmp_root("supersede");
+        let mem_dir = root.join(".ai").join("memory");
+        fs::create_dir_all(mem_dir.join("inbox")).unwrap();
+        write_candidate(&mem_dir, "100-agent-old.md", "sfw", "", "old claim");
+        memory_promote(&root, "100-agent-old.md", "decisions.md").unwrap();
+        write_candidate(
+            &mem_dir,
+            "200-agent-new.md",
+            "sfw",
+            "supersedes: 100-agent-old.md\n",
+            "new claim",
+        );
+        memory_promote(&root, "200-agent-new.md", "decisions.md").unwrap();
+        let eff = effective_supersessions(&root);
+        let (head, _) = eff.get("100-agent-old.md").expect("A superseded");
+        assert_eq!(head, "200-agent-new.md");
+        assert!(mem_dir.join("archive").join("100-agent-old.md").exists());
+        assert!(mem_dir.join("archive").join("200-agent-new.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_promote_supersede_chain_must_be_explicit() {
+        // Adversarial: B supersedes A. C tries to supersede A alone —
+        // refused fail-closed; C naming the head B as well succeeds.
+        let root = tmp_root("supersede-chain");
+        let mem_dir = root.join(".ai").join("memory");
+        fs::create_dir_all(mem_dir.join("inbox")).unwrap();
+        write_candidate(&mem_dir, "100-agent-a.md", "sfw", "", "claim a");
+        memory_promote(&root, "100-agent-a.md", "decisions.md").unwrap();
+        write_candidate(
+            &mem_dir,
+            "200-agent-b.md",
+            "sfw",
+            "supersedes: 100-agent-a.md\n",
+            "claim b",
+        );
+        memory_promote(&root, "200-agent-b.md", "decisions.md").unwrap();
+        write_candidate(
+            &mem_dir,
+            "300-agent-c.md",
+            "sfw",
+            "supersedes: 100-agent-a.md\n",
+            "claim c",
+        );
+        let err = memory_promote(&root, "300-agent-c.md", "decisions.md").unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("supersede_target_already_superseded"), "{}", msg);
+        assert!(msg.contains("200-agent-b.md"), "{}", msg);
+        // Refusal is total: C is still in the inbox, nothing archived.
+        assert!(mem_dir.join("inbox").join("300-agent-c.md").exists());
+        // The explicit chain — naming A and its head B — promotes.
+        write_candidate(
+            &mem_dir,
+            "300-agent-c.md",
+            "sfw",
+            "supersedes: 100-agent-a.md, 200-agent-b.md\n",
+            "claim c",
+        );
+        memory_promote(&root, "300-agent-c.md", "decisions.md").unwrap();
+        let eff = effective_supersessions(&root);
+        assert_eq!(eff.get("100-agent-a.md").unwrap().0, "200-agent-b.md");
+        assert_eq!(eff.get("200-agent-b.md").unwrap().0, "300-agent-c.md");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_promote_supersede_target_validation() {
+        // Adversarial: unknown target, self-supersession, and a
+        // traversal-shaped target all refuse before any write.
+        let root = tmp_root("supersede-invalid");
+        let mem_dir = root.join(".ai").join("memory");
+        fs::create_dir_all(mem_dir.join("inbox")).unwrap();
+        write_candidate(
+            &mem_dir,
+            "100-agent-a.md",
+            "sfw",
+            "supersedes: 999-agent-ghost.md\n",
+            "claim",
+        );
+        let err = memory_promote(&root, "100-agent-a.md", "decisions.md").unwrap_err();
+        assert!(format!("{}", err).contains("supersede_target_not_found"));
+        write_candidate(
+            &mem_dir,
+            "100-agent-a.md",
+            "sfw",
+            "supersedes: 100-agent-a.md\n",
+            "claim",
+        );
+        let err = memory_promote(&root, "100-agent-a.md", "decisions.md").unwrap_err();
+        assert!(format!("{}", err).contains("supersede_self_refused"));
+        write_candidate(
+            &mem_dir,
+            "100-agent-a.md",
+            "sfw",
+            "supersedes: ../decisions.md\n",
+            "claim",
+        );
+        let err = memory_promote(&root, "100-agent-a.md", "decisions.md").unwrap_err();
+        assert!(format!("{}", err).contains("supersede_target_invalid"));
+        // Nothing was promoted or ledgered by any refusal.
+        assert!(mem_dir.join("inbox").join("100-agent-a.md").exists());
+        assert!(!supersessions_path(&root).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_promote_supersession_never_launders_labels() {
+        // Adversarial (the named case): an sfw successor supersedes
+        // an nsfw record. The wall reads each record's OWN stamp
+        // before and after: the target stays nsfw-stamped in its
+        // archive file, the successor keeps its own sfw stamp, and
+        // the ledger carries names and times only — no label fields
+        // exist in it to launder through.
+        let root = tmp_root("supersede-labels");
+        let mem_dir = root.join(".ai").join("memory");
+        fs::create_dir_all(mem_dir.join("inbox")).unwrap();
+        // Restricted-origin nsfw record, promoted inside its own
+        // restricted repo (the wall permits it here).
+        fs::write(root.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        fs::write(
+            mem_dir.join("inbox").join("100-agent-old.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n\nadult claim",
+        )
+        .unwrap();
+        memory_promote(&root, "100-agent-old.md", "lessons.md").unwrap();
+        fs::write(
+            mem_dir.join("inbox").join("200-agent-new.md"),
+            "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: replacement text is a build note; reviewed\nsupersedes: 100-agent-old.md\n---\n\nbuild note",
+        )
+        .unwrap();
+        memory_promote(&root, "200-agent-new.md", "lessons.md").unwrap();
+        let old_text = fs::read_to_string(mem_dir.join("archive").join("100-agent-old.md")).unwrap();
+        let old_stamp = parse_label_frontmatter(&old_text, Lane::Restricted);
+        assert_eq!(old_stamp.content_label, ContentLabel::Nsfw);
+        assert_eq!(old_stamp.origin_lane, Lane::Restricted);
+        let new_text = fs::read_to_string(mem_dir.join("archive").join("200-agent-new.md")).unwrap();
+        let new_stamp = parse_label_frontmatter(&new_text, Lane::Restricted);
+        assert_eq!(new_stamp.content_label, ContentLabel::Sfw);
+        let ledger = fs::read_to_string(supersessions_path(&root)).unwrap();
+        assert!(!ledger.contains("nsfw") && !ledger.contains("sfw"), "{}", ledger);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -34,10 +34,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord};
 use crate::roadmap::{
     attempt_history, decide_content_label, label_frontmatter, now_epoch, parse_label_frontmatter,
-    read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt,
-    TaskStatus,
+    parse_temporal_frontmatter, parse_valid_from, read_attempts, record_frontmatter, repo_lane,
+    roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt, TaskStatus, TemporalStamp,
 };
-use crate::{memory_inbox, memory_promote, run_git, BlochError, Result};
+use crate::{
+    effective_supersessions, memory_inbox, memory_promote, run_git, BlochError, Result,
+};
 
 /// Maximum bytes accepted for one JSON-RPC line. The bound itself
 /// is owned by the era guard since v0.4; this name is kept as the
@@ -225,6 +227,13 @@ pub struct MemoryEntry {
     pub state: String,
     /// Record subject (§10.4; empty when the record carries none).
     pub subject: String,
+    /// Superseded-at epoch (from the repo's supersession ledger;
+    /// `Some` only together with `superseded_by`).
+    pub superseded_at: Option<i64>,
+    /// Successor record file name when this record is superseded.
+    pub superseded_by: Option<String>,
+    /// Temporal block (frontmatter: valid_from / supersedes).
+    pub temporal: TemporalStamp,
     /// Entry text (bounded).
     pub text: String,
     /// First heading, or the file name.
@@ -517,6 +526,10 @@ impl FleetIndex {
             if mem_dir.is_dir() {
                 walk_md_files(&mem_dir, 0, &mut files);
             }
+            // Supersession state (temporal fact model): the repo's
+            // ledger, already effectiveness-filtered against the
+            // archive files by the lib reader.
+            let superseded_map = effective_supersessions(&root);
             let mut repo_entries: Vec<MemoryEntry> = Vec::new();
             for path in &files {
                 let fname = path
@@ -543,6 +556,14 @@ impl FleetIndex {
                     "promoted"
                 };
                 let (scope, subject) = crate::roadmap::parse_record_fields(&text);
+                let (superseded_by, superseded_at) = if state == "archive" {
+                    match superseded_map.get(&fname) {
+                        Some((by, at)) => (Some(by.clone()), Some(*at)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
                 repo_entries.push(MemoryEntry {
                     id: format!("{}:{}", name, rel),
                     label: parse_label_frontmatter(&text, lane),
@@ -551,6 +572,9 @@ impl FleetIndex {
                     scope,
                     state: state.to_string(),
                     subject,
+                    superseded_at,
+                    superseded_by,
+                    temporal: parse_temporal_frontmatter(&text),
                     title: entry_title(&text, &fname),
                     text,
                 });
@@ -647,6 +671,45 @@ impl FleetIndex {
     }
 }
 
+/// A record's birth epoch, when knowable: the proposal epoch that
+/// prefixes inbox/archive file names (`<epoch>-<agent>-<topic>.md`).
+/// Curated files carry no birth epoch and read as always-held.
+fn entry_birth(e: &MemoryEntry) -> Option<i64> {
+    let fname = e.rel.rsplit('/').next().unwrap_or("");
+    fname
+        .split('-')
+        .next()
+        .and_then(|head| head.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+}
+
+/// Whether an entry's claim held at epoch `t` (temporal fact model):
+/// it had taken effect (valid_from, else birth) and had not yet been
+/// superseded. This is the only currency test search applies — the
+/// default search is this test at `t = now`.
+fn entry_held_at(e: &MemoryEntry, t: i64) -> bool {
+    let start = e.temporal.valid_from.or_else(|| entry_birth(e));
+    if let Some(s) = start {
+        if s > t {
+            return false;
+        }
+    }
+    if let Some(at) = e.superseded_at {
+        if at <= t {
+            return false;
+        }
+    }
+    true
+}
+
+/// The entry id of an entry's successor (same repo, archive state),
+/// when the entry is superseded.
+fn successor_id(e: &MemoryEntry) -> Option<String> {
+    e.superseded_by
+        .as_ref()
+        .map(|by| format!("{}:.ai/memory/archive/{}", e.repo, by))
+}
+
 fn query_tokens(query: &str) -> Vec<String> {
     query
         .to_ascii_lowercase()
@@ -658,6 +721,34 @@ fn query_tokens(query: &str) -> Vec<String> {
 fn text_matches(haystack: &str, tokens: &[String]) -> bool {
     let lc = haystack.to_ascii_lowercase();
     tokens.iter().all(|t| lc.contains(t.as_str()))
+}
+
+/// One memory_search hit. `temporal_status` is `current` for a
+/// record held at the search's as-of time; a chain-included record
+/// carries `superseded` plus its successor id and supersession
+/// epoch, so a superseded record is never presented as current.
+fn search_hit_json(e: &MemoryEntry, tokens: &[String], temporal_status: &str) -> serde_json::Value {
+    let mut hit = serde_json::json!({
+        "content_label": e.label.content_label.as_str(),
+        "id": e.id,
+        "origin_lane": e.label.origin_lane.as_str(),
+        "repo": e.repo,
+        "rel": e.rel,
+        "scope": e.scope.as_str(),
+        "snippet": snippet(&e.text, tokens),
+        "state": e.state,
+        "subject": e.subject,
+        "temporal_status": temporal_status,
+        "title": e.title,
+    });
+    if let Some(vf) = e.temporal.valid_from {
+        hit["valid_from"] = serde_json::json!(vf);
+    }
+    if temporal_status == "superseded" {
+        hit["superseded_by"] = serde_json::json!(successor_id(e));
+        hit["superseded_at"] = serde_json::json!(e.superseded_at);
+    }
+    hit
 }
 
 fn snippet(text: &str, tokens: &[String]) -> String {
@@ -704,13 +795,14 @@ pub fn tool_definitions() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "memory_search",
-            "description": "Read. Cross-repo search over indexed .ai/memory entries, lane-filtered server-side (nsfw hidden from general-only callers).",
+            "description": "Read. Cross-repo search over indexed .ai/memory entries, lane-filtered server-side (nsfw hidden from general-only callers). Temporal: current records only by default (superseded hidden); as_of reconstructs what held then, chain entries labelled superseded.",
             "inputSchema": obj(serde_json::json!({
                 "query": s("Search text (all tokens match)."),
                 "repo": s("Repo filter"),
                 "state": e("State filter.", vec!["inbox", "promoted", "archive"]),
                 "caller": s("Caller name."),
                 "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
+                "as_of": s("As-of time: epoch seconds or ISO 8601 UTC (default now)."),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50}
             }), vec!["query"]),
             "annotations": read
@@ -736,7 +828,9 @@ pub fn tool_definitions() -> serde_json::Value {
                 "generation": {"type": "integer", "minimum": 0, "description": "Repo's current fencing generation."},
                 "content_label": e("Claimed label (needs label_evidence).", vec!["sfw", "nsfw"]),
                 "label_evidence": s("Label evidence."),
-                "source_repo": s("Cross-repo source repo; its lane stamps origin_lane.")
+                "source_repo": s("Cross-repo source repo; its lane stamps origin_lane."),
+                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Archived record file names this entry supersedes (declared here, resolved at promotion)."},
+                "valid_from": s("When the entry's claim holds from: epoch seconds or ISO 8601 UTC.")
             }), vec!["repo", "agent", "topic", "content", "generation"]),
             "annotations": write_inbox
         },
@@ -961,6 +1055,23 @@ impl McpServer {
         let repo_filter = arg_str(args, "repo");
         let state_filter = arg_str(args, "state");
         let limit = arg_limit(args);
+        // Temporal view: the default search is the current view
+        // (t = now, superseded records hidden). An explicit as_of
+        // reconstructs what held then, chain entries included and
+        // labelled superseded — never presented as current.
+        let as_of = match arg_str(args, "as_of") {
+            Some(raw) => match parse_valid_from(&raw) {
+                Some(t) => Some(t),
+                None => {
+                    return Err(format!(
+                        "invalid_params: bad as_of '{}' (epoch seconds or ISO 8601 UTC)",
+                        raw
+                    ))
+                }
+            },
+            None => None,
+        };
+        let t = as_of.unwrap_or_else(now_epoch);
         let mut results = Vec::new();
         for e in &self.index.entries {
             if !clearance.can_see(e.label.content_label) {
@@ -976,27 +1087,89 @@ impl McpServer {
                     continue;
                 }
             }
+            if !entry_held_at(e, t) {
+                continue;
+            }
             let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
             if !text_matches(&hay, &tokens) {
                 continue;
             }
-            results.push(serde_json::json!({
-                "content_label": e.label.content_label.as_str(),
-                "id": e.id,
-                "origin_lane": e.label.origin_lane.as_str(),
-                "repo": e.repo,
-                "rel": e.rel,
-                "scope": e.scope.as_str(),
-                "snippet": snippet(&e.text, &tokens),
-                "state": e.state,
-                "subject": e.subject,
-                "title": e.title,
-            }));
+            results.push(search_hit_json(e, &tokens, "current"));
             if results.len() >= limit {
                 break;
             }
         }
+        if as_of.is_some() && results.len() < limit {
+            // Chain inclusion: a superseded record whose chain leads
+            // to a record held at t is part of that record's history
+            // at t — returned, labelled superseded, so the chain is
+            // visible without ever reading as current.
+            let held_ids: std::collections::HashSet<String> =
+                results.iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
+            for e in &self.index.entries {
+                if results.len() >= limit {
+                    break;
+                }
+                if held_ids.contains(&e.id) || e.superseded_at.is_none() {
+                    continue;
+                }
+                if !clearance.can_see(e.label.content_label) {
+                    continue;
+                }
+                if let Some(r) = &repo_filter {
+                    if &e.repo != r {
+                        continue;
+                    }
+                }
+                if let Some(s) = &state_filter {
+                    if &e.state != s {
+                        continue;
+                    }
+                }
+                let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
+                if !text_matches(&hay, &tokens) {
+                    continue;
+                }
+                if self.chain_reaches_held(e, t, &held_ids) {
+                    results.push(search_hit_json(e, &tokens, "superseded"));
+                }
+            }
+        }
         Ok(serde_json::json!({"results": results}))
+    }
+
+    /// Follow an entry's supersession chain (successor links, depth
+    /// bounded, cycle-safe) looking for an entry held at `t` whose id
+    /// is in `held_ids`.
+    fn chain_reaches_held(
+        &self,
+        e: &MemoryEntry,
+        t: i64,
+        held_ids: &std::collections::HashSet<String>,
+    ) -> bool {
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut current = e;
+        for _ in 0..8 {
+            let Some(sid) = successor_id(current) else {
+                return false;
+            };
+            if held_ids.contains(&sid) {
+                return true;
+            }
+            if !visited.insert(sid.clone()) {
+                return false;
+            }
+            let Some(next) = self
+                .index
+                .entries
+                .iter()
+                .find(|x| x.id == sid && entry_held_at(x, t) == false)
+            else {
+                return false;
+            };
+            current = next;
+        }
+        false
     }
 
     fn tool_memory_get(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -1025,8 +1198,12 @@ impl McpServer {
             "scope": entry.scope.as_str(),
             "state": entry.state,
             "subject": entry.subject,
+            "superseded_at": entry.superseded_at,
+            "superseded_by": successor_id(entry),
+            "supersedes": entry.temporal.supersedes,
             "text": entry.text,
             "title": entry.title,
+            "valid_from": entry.temporal.valid_from,
         }))
     }
 
@@ -1085,6 +1262,37 @@ impl McpServer {
             }
             _ => {}
         }
+        // Temporal block (optional): supersession is DECLARED here
+        // and resolved at promotion — the propose act validates the
+        // declaration's shape only; whether the targets exist and
+        // may be superseded is the promotion gate's call.
+        let mut temporal = TemporalStamp::default();
+        if let Some(list) = args.get("supersedes").and_then(|v| v.as_array()) {
+            for item in list {
+                let name = item.as_str().ok_or_else(|| {
+                    "invalid_params: supersedes entries must be strings".to_string()
+                })?;
+                if name.contains('/')
+                    || name.contains('\\')
+                    || name.starts_with('.')
+                    || !name.ends_with(".md")
+                {
+                    return Err(format!(
+                        "invalid_params: supersedes entry '{}' is not a plain record file name",
+                        name
+                    ));
+                }
+                temporal.supersedes.push(name.to_string());
+            }
+        }
+        if let Some(raw) = arg_str(args, "valid_from") {
+            temporal.valid_from = Some(parse_valid_from(&raw).ok_or_else(|| {
+                format!(
+                    "invalid_params: bad valid_from '{}' (epoch seconds or ISO 8601 UTC)",
+                    raw
+                )
+            })?);
+        }
         let claimed = arg_str(args, "content_label").and_then(|s| ContentLabel::parse(&s));
         let label_evidence = arg_str(args, "label_evidence").unwrap_or_default();
         // Origin is the source repo's lane for transfers (§9.1: provenance
@@ -1109,7 +1317,7 @@ impl McpServer {
         }
         let labelled = format!(
             "{}{}<!-- bloch:proposer {} -->\n{}",
-            label_frontmatter(&stamp),
+            record_frontmatter(&stamp, &temporal),
             "",
             agent,
             content
@@ -2094,6 +2302,196 @@ mod tests {
         assert!(!is_error(&resp));
         assert!(result_text(&resp).contains("use sprockets everywhere"));
         let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// A one-repo server over hand-built temporal files: archived
+    /// record A (epoch 100) superseded by archived record B
+    /// (epoch 200) at ledger time 250, plus an inbox record whose
+    /// valid_from lies far in the future.
+    fn temporal_server() -> (McpServer, PathBuf) {
+        let base = tmp_root("temporal");
+        let repo = base.join("repo_t");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::create_dir_all(mem.join("inbox")).unwrap();
+        fs::write(
+            mem.join("archive").join("100-worker-old.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n# Old\n\nsprocket alignment procedure v1\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("200-worker-new.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\nsupersedes: 100-worker-old.md\n---\n# New\n\nsprocket alignment procedure v2\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("supersessions.jsonl"),
+            "{\"at_epoch\":250,\"record\":\"100-worker-old.md\",\"superseded_by\":\"200-worker-new.md\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("inbox").join("300-worker-future.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\nvalid_from: 9999999999\n---\n# Future\n\nsprocket future claim\n",
+        )
+        .unwrap();
+        let srv = McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: None,
+            roots: vec![repo],
+        })
+        .unwrap();
+        (srv, base)
+    }
+
+    fn search_ids(resp: &serde_json::Value) -> Vec<(String, String)> {
+        resp["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["id"].as_str().unwrap().to_string(),
+                    r["temporal_status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn memory_search_temporal_views() {
+        let (mut srv, base) = temporal_server();
+        // Default (now): only the current record — the superseded
+        // one is hidden, the not-yet-valid one is hidden.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket"}),
+        );
+        assert!(!is_error(&resp));
+        let ids = search_ids(&resp);
+        assert_eq!(ids.len(), 1, "{:?}", ids);
+        assert!(ids[0].0.ends_with("200-worker-new.md"));
+        assert_eq!(ids[0].1, "current");
+        // As of 150 (before the supersession): A held and current;
+        // B had not been born.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "150"}),
+        );
+        let ids = search_ids(&resp);
+        assert_eq!(ids.len(), 1, "{:?}", ids);
+        assert!(ids[0].0.ends_with("100-worker-old.md"));
+        assert_eq!(ids[0].1, "current");
+        // As of 300: B current, and A rides along LABELLED
+        // superseded — visible as history, never as current.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "300"}),
+        );
+        let ids = search_ids(&resp);
+        assert_eq!(ids.len(), 2, "{:?}", ids);
+        let a = ids.iter().find(|(id, _)| id.ends_with("100-worker-old.md")).unwrap();
+        assert_eq!(a.1, "superseded");
+        let results = &resp["result"]["structuredContent"]["results"];
+        let a_json = results
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_str().unwrap().ends_with("100-worker-old.md"))
+            .unwrap();
+        assert_eq!(a_json["superseded_at"], 250);
+        assert!(a_json["superseded_by"]
+            .as_str()
+            .unwrap()
+            .ends_with("200-worker-new.md"));
+        // As of the far future: the valid_from record joins.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "9999999999"}),
+        );
+        let ids = search_ids(&resp);
+        assert!(ids.iter().any(|(id, _)| id.ends_with("300-worker-future.md")), "{:?}", ids);
+        // A malformed as_of is refused, never guessed.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "yesterdayish"}),
+        );
+        assert!(is_error(&resp));
+        assert!(result_text(&resp).contains("invalid_params"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_search_superseded_keeps_own_label() {
+        // Adversarial: an nsfw record superseded by an sfw one. In
+        // the as-of chain view the old record appears labelled
+        // superseded AND still carrying its own nsfw label — the
+        // temporal machinery never relabels it — and a general-only
+        // caller does not see it at all.
+        let base = tmp_root("temporal-labels");
+        let repo = base.join("repo_r");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(repo.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        fs::write(
+            mem.join("archive").join("100-worker-old.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n# Old\n\nsprocket adult pacing claim v1\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("200-worker-new.md"),
+            "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: replacement is a build note; reviewed\nsupersedes: 100-worker-old.md\n---\n# New\n\nsprocket build note v2\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("supersessions.jsonl"),
+            "{\"at_epoch\":250,\"record\":\"100-worker-old.md\",\"superseded_by\":\"200-worker-new.md\"}\n",
+        )
+        .unwrap();
+        let mut srv = McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: None,
+            roots: vec![repo],
+        })
+        .unwrap();
+        // Cleared caller, as-of after the supersession: both
+        // records, the old one superseded-labelled and nsfw-labelled.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "300", "clearance": "all"}),
+        );
+        let results = &resp["result"]["structuredContent"]["results"];
+        let arr = results.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "{}", result_text(&resp));
+        let old = arr
+            .iter()
+            .find(|r| r["id"].as_str().unwrap().ends_with("100-worker-old.md"))
+            .unwrap();
+        assert_eq!(old["temporal_status"], "superseded");
+        assert_eq!(old["content_label"], "nsfw");
+        assert_eq!(old["origin_lane"], "restricted");
+        // General-only caller: the nsfw record is invisible in
+        // every view, chain or not.
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "sprocket", "as_of": "300"}),
+        );
+        let ids = search_ids(&resp);
+        assert_eq!(ids.len(), 1, "{:?}", ids);
+        assert!(ids[0].0.ends_with("200-worker-new.md"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1639,12 +1639,106 @@ pub fn parse_record_fields(text: &str) -> (Scope, String) {
 
 /// Render a label stamp as frontmatter lines for lesson / inbox records.
 pub fn label_frontmatter(stamp: &LabelStamp) -> String {
+    record_frontmatter(stamp, &TemporalStamp::default())
+}
+
+/// Render a record's full birth frontmatter: the label stamp plus the
+/// temporal block (below), in one `---` block. `label_frontmatter` is
+/// this with an empty temporal block, so records that never use the
+/// temporal mechanisms render byte-identically to before.
+pub fn record_frontmatter(stamp: &LabelStamp, temporal: &TemporalStamp) -> String {
     format!(
-        "---\norigin_lane: {}\ncontent_label: {}\nevidence: {}\n---\n",
+        "---\norigin_lane: {}\ncontent_label: {}\nevidence: {}\n{}---\n",
         stamp.origin_lane.as_str(),
         stamp.content_label.as_str(),
-        stamp.evidence
+        stamp.evidence,
+        temporal_frontmatter_lines(temporal)
     )
+}
+
+// ---------------------------------------------------------------------------
+// Temporal fact model: valid_from + supersedes (warm adaptation, 2026-11-26)
+// ---------------------------------------------------------------------------
+
+/// A record's temporal block (frontmatter, beside the label stamp):
+/// when the record's claim takes effect, and which earlier records it
+/// supersedes. Adapted from the temporal fact model of
+/// writerslogic/warm (Apache-2.0) — semantics only, no warm code or
+/// dependency: warm's store has no lane law, so its model is ported
+/// into bloch's own record/gate machinery, where supersession is a
+/// promotion act and never touches labels.
+///
+/// Supersession semantics (enforced in `memory_promote`):
+/// - a superseding record is a NEW record carrying its own birth
+///   metadata through the D-1030 gate; supersession never changes
+///   what the lane wall reads for either record;
+/// - superseded records are hidden from default search, never
+///   deleted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TemporalStamp {
+    /// Record file names (inbox/archive file namespace of the same
+    /// repo) this record supersedes, in declared order.
+    pub supersedes: Vec<String>,
+    /// Epoch seconds from which the record's claim holds. `None` =
+    /// unstated (the record holds from its birth).
+    pub valid_from: Option<i64>,
+}
+
+/// Parse a `valid_from` value: epoch seconds, an ISO 8601 UTC
+/// timestamp (the strict [`parse_iso8601_utc`] shape), or a bare
+/// ISO date (midnight UTC that day). Anything else is `None` —
+/// callers that gate on the value treat an unparseable one as
+/// unstated, never as a guessed time.
+pub fn parse_valid_from(value: &str) -> Option<i64> {
+    let v = value.trim();
+    if let Ok(epoch) = v.parse::<i64>() {
+        return Some(epoch);
+    }
+    if v.len() == 10 {
+        return parse_iso8601_utc(&format!("{}T00:00:00Z", v));
+    }
+    parse_iso8601_utc(v)
+}
+
+/// Parse the temporal block out of a record's frontmatter. Scans the
+/// same bounded opening window as `parse_label_frontmatter` (24
+/// lines), so every reader sees the same block the gates see.
+/// Absent fields default (no valid_from, no supersedes) — temporal
+/// metadata is additive and never required at birth.
+pub fn parse_temporal_frontmatter(text: &str) -> TemporalStamp {
+    let mut stamp = TemporalStamp::default();
+    for line in text.lines().take(24) {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("valid_from:") {
+            if stamp.valid_from.is_none() {
+                stamp.valid_from = parse_valid_from(v);
+            }
+        } else if let Some(v) = t.strip_prefix("supersedes:") {
+            if stamp.supersedes.is_empty() {
+                stamp.supersedes = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+    }
+    stamp
+}
+
+/// Render a temporal block as frontmatter lines (empty string when
+/// the block is empty, so label-only records are unchanged).
+/// `valid_from` renders as epoch seconds — the canonical machine
+/// form; ISO input is accepted at parse time and normalized here.
+pub fn temporal_frontmatter_lines(stamp: &TemporalStamp) -> String {
+    let mut out = String::new();
+    if let Some(epoch) = stamp.valid_from {
+        out.push_str(&format!("valid_from: {}\n", epoch));
+    }
+    if !stamp.supersedes.is_empty() {
+        out.push_str(&format!("supersedes: {}\n", stamp.supersedes.join(", ")));
+    }
+    out
 }
 
 /// Parse a label stamp out of a record's frontmatter. Falls back to the
@@ -4132,6 +4226,61 @@ mod tests {
         }
         deep.push_str("origin_lane: general\ncontent_label: sfw\n");
         assert_eq!(missing_birth_labels(&deep).len(), 2);
+    }
+
+    #[test]
+    fn temporal_frontmatter_roundtrip() {
+        // Validation: a fully stamped record renders and re-parses
+        // identically; ISO input normalizes to epoch.
+        let stamp = LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "unit test".to_string(),
+        };
+        let temporal = TemporalStamp {
+            valid_from: Some(1_735_689_600),
+            supersedes: vec!["1700000000-worker-old.md".to_string()],
+        };
+        let text = format!("{}# Title\n", record_frontmatter(&stamp, &temporal));
+        let parsed = parse_temporal_frontmatter(&text);
+        assert_eq!(parsed, temporal);
+        // ISO 8601 input parses to the same epoch (2025-01-01T00:00:00Z).
+        assert_eq!(parse_valid_from("2025-01-01"), Some(1_735_689_600));
+        assert_eq!(
+            parse_valid_from("2025-01-01T00:00:00Z"),
+            Some(1_735_689_600)
+        );
+        assert_eq!(parse_iso8601_utc(&iso8601_utc(1_735_689_600)), Some(1_735_689_600));
+        // An empty temporal block renders nothing and parses empty:
+        // label-only records are byte-identical to before.
+        assert_eq!(temporal_frontmatter_lines(&TemporalStamp::default()), "");
+        assert_eq!(
+            record_frontmatter(&stamp, &TemporalStamp::default()),
+            label_frontmatter(&stamp)
+        );
+        assert_eq!(
+            parse_temporal_frontmatter("# No frontmatter\n\nbody\n"),
+            TemporalStamp::default()
+        );
+    }
+
+    #[test]
+    fn temporal_parse_adversarial() {
+        // Adversarial: garbage valid_from is unstated, never guessed.
+        assert_eq!(parse_valid_from("next tuesday"), None);
+        assert_eq!(parse_valid_from("2025-13-40"), None);
+        assert_eq!(parse_valid_from(""), None);
+        // A supersedes line past the 24-line window is not seen, so a
+        // candidate cannot smuggle a supersession past the gate.
+        let mut deep = String::new();
+        for _ in 0..24 {
+            deep.push_str("filler\n");
+        }
+        deep.push_str("supersedes: 1700000000-worker-old.md\n");
+        assert!(parse_temporal_frontmatter(&deep).supersedes.is_empty());
+        // Empty list items are dropped, order preserved.
+        let parsed = parse_temporal_frontmatter("supersedes: a.md,, b.md ,\n");
+        assert_eq!(parsed.supersedes, vec!["a.md".to_string(), "b.md".to_string()]);
     }
 
     #[test]

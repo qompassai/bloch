@@ -510,6 +510,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::roadmap::{ContentLabel, Lane};
+use crate::server::FleetIndex;
 
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1090,10 @@ pub struct LifecycleIndex {
     /// UIDs whose ledger history conflicted (also flagged
     /// `disputed` on the lesson itself when it is indexed).
     pub disputed_uids: Vec<String>,
+    /// Every ledger event, (repo, event) in repo order — the
+    /// signal engine's citation source and the batch generator's
+    /// carry-over memory.
+    pub events: Vec<(String, LifecycleEvent)>,
 }
 
 /// Project lifecycle state for every indexed lesson from the
@@ -1285,11 +1290,18 @@ pub fn project_lifecycle(
         }
     }
 
+    let mut all_events: Vec<(String, LifecycleEvent)> = Vec::new();
+    for (repo, events) in ledgers {
+        for ev in events {
+            all_events.push((repo.clone(), ev.clone()));
+        }
+    }
     LifecycleIndex {
         by_uid,
         tombstones,
         tombstone_repos,
         disputed_uids: disputed.into_iter().collect(),
+        events: all_events,
     }
 }
 
@@ -1308,3 +1320,654 @@ pub fn tier_includes(tier: &str, state: LifecycleState) -> bool {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Signal engine (SPEC §3.1, §3.2, §3.3)
+// ---------------------------------------------------------------------------
+
+/// Whether an outcome record counts as *verified* for lifecycle
+/// signals. §3.1 requires "reviewer or independent verification"
+/// and states that self-reported and unverified records are
+/// bookkeeping only (the D-1068 counting rule). In the outcome
+/// store's ladder that is `independently_cross_checked` (a separate
+/// checker re-derived the result) or `owner_judged` (the Owner
+/// judged it personally). `tool_checked` — a gate the producing run
+/// itself passed — and `self_reported` move nothing here; this is
+/// deliberately stricter than `OutcomeRecord::lesson_eligible`.
+pub fn outcome_verified(rec: &crate::outcome::OutcomeRecord) -> bool {
+    matches!(
+        rec.verification,
+        crate::outcome::VerificationStrength::IndependentlyCrossChecked
+            | crate::outcome::VerificationStrength::OwnerJudged
+    )
+}
+
+/// The §3.1 signals for one lesson, computed from the index at a
+/// stated `now` (the computation is a pure function of the index +
+/// now, so tests and rebuilds agree). Signals are corroboration,
+/// never causation (§7.2), and are labelled as such in reports.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LessonSignals {
+    /// Days provably active (genesis / first review → now);
+    /// `None` = active period unproven (no lifecycle event yet).
+    pub active_days: Option<i64>,
+    /// Distinct linked application families (§3.1).
+    pub linked_families: usize,
+    /// Distinct repos among linked families.
+    pub linked_repos: usize,
+    /// Distinct linked families with a verified green outcome.
+    pub verified_success_families: usize,
+    /// Distinct repos among verified success families.
+    pub success_repos: usize,
+    /// Largest verified-success family count in any one repo.
+    pub success_single_repo_max: usize,
+    /// Distinct linked families with a verified negative outcome.
+    pub verified_negative_families: usize,
+    /// Success + negative verified families.
+    pub decisive_families: usize,
+    /// Wilson lower bound over verified decisive families.
+    pub wilson_lb: f64,
+    /// Wilson upper bound over verified decisive families.
+    pub wilson_ub: f64,
+    /// Distinct later families where a joined signature recurred.
+    pub signature_recurrence_families: usize,
+    /// Epoch of the most recent recurrence (any joined signature).
+    pub last_recurrence_epoch: Option<i64>,
+    /// Distinct structural neighbours (tasks, signatures, joining
+    /// outcomes, derived lessons); duplicates do not inflate.
+    pub lineage_degree: usize,
+    /// Distinct tasks among verified success families.
+    pub distinct_success_tasks: usize,
+    /// Resolvable gate/artefact/lifecycle references naming the UID.
+    pub explicit_citations: usize,
+    /// Latest verified success, citation, or recurrence epoch.
+    pub last_corroborated_epoch: Option<i64>,
+    /// Every path-shaped evidence reference still resolves.
+    pub evidence_resolves: bool,
+    /// True when nothing corroborates the lesson (the honest
+    /// label — never "unused": bloch keeps no retrieval log, §3.1).
+    pub uncorroborated: bool,
+    /// Epoch of the latest ledger event for this lesson (the
+    /// recorded-review proxy for "last material correction" —
+    /// content edits emit no ledger events by the §0.7 no-capture-
+    /// burden rule, and the batch surfaces this proxy by name).
+    pub last_review_epoch: Option<i64>,
+    /// Verified negative families recorded after `last_review_epoch`.
+    pub negatives_after_review: usize,
+    /// Verified success families recorded after `last_review_epoch`.
+    pub successes_after_review: usize,
+    /// The actor contributing the largest share of this lesson's
+    /// counted families, with its share (§7.2 gaming audit: a
+    /// single actor over 20% is flagged in the batch).
+    pub top_contributor: Option<(String, usize, usize)>,
+}
+
+impl LessonSignals {
+    /// The signal snapshot as stored in ledger events / batches —
+    /// by value, never by reference to a mutable report (§1.2).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// Compute the §3.1 signals for the lesson at `lesson_idx`.
+pub fn compute_signals(index: &FleetIndex, lesson_idx: usize, now_epoch: i64) -> LessonSignals {
+    let lesson = &index.lessons[lesson_idx];
+    let lc = index.lifecycle.by_uid.get(&lesson.uid);
+    let lineage = &index.lineage;
+
+    let tasks: BTreeSet<String> = lineage
+        .lesson_tasks
+        .iter()
+        .filter(|(i, _)| *i == lesson_idx)
+        .map(|(_, t)| t.clone())
+        .collect();
+    let signatures: BTreeSet<String> = lineage
+        .lesson_signatures
+        .iter()
+        .filter(|(i, _, _)| *i == lesson_idx)
+        .map(|(_, s, _)| s.clone())
+        .collect();
+
+    // Joined outcomes: outcome→task joins a lesson task (the
+    // round-2 join; an outcome without the task field is unjoined
+    // by construction and contributes nothing).
+    let joined_outcomes: Vec<usize> = lineage
+        .outcome_tasks
+        .iter()
+        .filter(|(_, t)| tasks.contains(t))
+        .map(|(i, _)| *i)
+        .collect();
+
+    // Families: outcome families keyed by outcome id (repo
+    // attributed to the joined lesson's repo — the application
+    // context the store records), signature families keyed by
+    // (repo, task), and the lesson's own attempt family.
+    let mut family_keys: BTreeSet<String> = BTreeSet::new();
+    let mut family_repos: BTreeSet<String> = BTreeSet::new();
+    for oi in &joined_outcomes {
+        family_keys.insert(format!("outcome:{}", index.outcomes[*oi].outcome_id));
+        family_repos.insert(lesson.repo.clone());
+    }
+    let sig_families: BTreeSet<(String, String)> = index
+        .attempt_fails
+        .iter()
+        .filter(|f| signatures.contains(&f.signature))
+        .map(|f| (f.repo.clone(), f.task.clone()))
+        .collect();
+    for (repo, task) in &sig_families {
+        family_keys.insert(format!("sig:{repo}:{task}"));
+        family_repos.insert(repo.clone());
+    }
+    if !tasks.is_empty()
+        && index
+            .attempt_fails
+            .iter()
+            .any(|f| f.repo == lesson.repo && tasks.contains(&f.task))
+    {
+        family_keys.insert(format!("attempts:{}:{}", lesson.repo, lesson.task_key()));
+        family_repos.insert(lesson.repo.clone());
+    }
+
+    // Verified outcome families.
+    let last_review_epoch = lc.and_then(|l| {
+        index
+            .lifecycle
+            .events
+            .iter()
+            .filter(|(_, e)| e.lesson_uid == lesson.uid)
+            .map(|(_, e)| e.decided_epoch())
+            .max()
+    });
+    let mut success_outcomes: Vec<usize> = Vec::new();
+    let mut negative_outcomes: Vec<usize> = Vec::new();
+    for oi in &joined_outcomes {
+        let rec = &index.outcomes[*oi];
+        if !outcome_verified(rec) {
+            continue;
+        }
+        match rec.result {
+            crate::outcome::OutcomeResult::Ok => success_outcomes.push(*oi),
+            crate::outcome::OutcomeResult::Failed
+            | crate::outcome::OutcomeResult::Abandoned => negative_outcomes.push(*oi),
+        }
+    }
+    // A verified outcome on task T also credits signature families
+    // (R, T) joined to this lesson: the same mechanism succeeding
+    // in another repo is the cross-repo evidence P-2 wants.
+    let success_tasks: BTreeSet<String> = success_outcomes
+        .iter()
+        .filter_map(|oi| index.outcomes[*oi].task.clone())
+        .collect();
+    let mut success_family_keys: BTreeSet<String> = BTreeSet::new();
+    let mut success_repos_set: BTreeSet<String> = BTreeSet::new();
+    let mut per_repo_success: BTreeMap<String, usize> = BTreeMap::new();
+    for oi in &success_outcomes {
+        success_family_keys.insert(format!("outcome:{}", index.outcomes[*oi].outcome_id));
+        success_repos_set.insert(lesson.repo.clone());
+        *per_repo_success.entry(lesson.repo.clone()).or_default() += 1;
+    }
+    for (repo, task) in &sig_families {
+        if success_tasks.contains(task) {
+            success_family_keys.insert(format!("sig:{repo}:{task}"));
+            success_repos_set.insert(repo.clone());
+            *per_repo_success.entry(repo.clone()).or_default() += 1;
+        }
+    }
+    let verified_success_families = success_family_keys.len();
+    let verified_negative_families = negative_outcomes.len();
+    let decisive = verified_success_families + verified_negative_families;
+    let (wilson_lb, wilson_ub) = wilson_interval(verified_success_families, decisive);
+
+    // Recurrence: distinct signature families after the earliest
+    // one (the originating incident is not a recurrence).
+    let mut recurrence_families = 0usize;
+    let mut last_recurrence_epoch: Option<i64> = None;
+    if !sig_families.is_empty() {
+        let origin = index
+            .attempt_fails
+            .iter()
+            .filter(|f| signatures.contains(&f.signature))
+            .map(|f| (f.ts_epoch, f.repo.clone(), f.task.clone()))
+            .min();
+        for (repo, task) in &sig_families {
+            let fam_ts = index
+                .attempt_fails
+                .iter()
+                .filter(|f| {
+                    signatures.contains(&f.signature) && &f.repo == repo && &f.task == task
+                })
+                .map(|f| f.ts_epoch)
+                .max()
+                .unwrap_or(0);
+            last_recurrence_epoch = Some(match last_recurrence_epoch {
+                Some(e) => e.max(fam_ts),
+                None => fam_ts,
+            });
+            match &origin {
+                Some((_, orepo, otask)) if orepo == repo && otask == task => {}
+                _ => recurrence_families += 1,
+            }
+        }
+    }
+
+    // Lineage degree: distinct structural neighbours.
+    let mut neighbours: BTreeSet<String> = BTreeSet::new();
+    for t in &tasks {
+        neighbours.insert(format!("task:{t}"));
+    }
+    for s in &signatures {
+        neighbours.insert(format!("sig:{s}"));
+    }
+    for oi in &joined_outcomes {
+        neighbours.insert(format!("outcome:{}", index.outcomes[*oi].outcome_id));
+    }
+    for (i, t) in &lineage.lesson_tasks {
+        if *i != lesson_idx && tasks.contains(t) {
+            neighbours.insert(format!("lesson:{}", index.lessons[*i].uid));
+        }
+    }
+    for (i, s, _) in &lineage.lesson_signatures {
+        if *i != lesson_idx && signatures.contains(s) {
+            neighbours.insert(format!("lesson:{}", index.lessons[*i].uid));
+        }
+    }
+
+    // Citations: gate decisions naming this UID (signal-engine
+    // markings are not citations) + successor references to it.
+    let mut explicit_citations = 0usize;
+    let mut citation_epoch: Option<i64> = None;
+    for (_, ev) in &index.lifecycle.events {
+        let cites = (ev.lesson_uid == lesson.uid && ev.decided_by != "signal-engine")
+            || ev.successor_uid.as_deref() == Some(lesson.uid.as_str());
+        if cites {
+            explicit_citations += 1;
+            citation_epoch = Some(match citation_epoch {
+                Some(e) => e.max(ev.decided_epoch()),
+                None => ev.decided_epoch(),
+            });
+        }
+    }
+
+    let success_epoch = success_outcomes
+        .iter()
+        .map(|oi| index.outcomes[*oi].recorded_at_epoch)
+        .max();
+    let last_corroborated_epoch = [success_epoch, citation_epoch, last_recurrence_epoch]
+        .into_iter()
+        .flatten()
+        .max();
+
+    let negatives_after_review = negative_outcomes
+        .iter()
+        .filter(|oi| {
+            last_review_epoch
+                .map(|r| index.outcomes[**oi].recorded_at_epoch > r)
+                .unwrap_or(true)
+        })
+        .count();
+    let successes_after_review = success_outcomes
+        .iter()
+        .filter(|oi| {
+            last_review_epoch
+                .map(|r| index.outcomes[**oi].recorded_at_epoch > r)
+                .unwrap_or(false)
+        })
+        .count();
+
+    // Gaming audit (§7.2): the largest single contributor of
+    // counted (verified decisive) families, by outcome server.
+    let mut by_server: BTreeMap<String, usize> = BTreeMap::new();
+    for oi in success_outcomes.iter().chain(negative_outcomes.iter()) {
+        *by_server.entry(index.outcomes[*oi].server.clone()).or_default() += 1;
+    }
+    let top_contributor = by_server
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(server, n)| (server, n, decisive));
+
+    LessonSignals {
+        active_days: lc
+            .and_then(|l| l.active_since_epoch)
+            .map(|since| (now_epoch - since) / 86_400),
+        linked_families: family_keys.len(),
+        linked_repos: family_repos.len(),
+        verified_success_families,
+        success_repos: success_repos_set.len(),
+        success_single_repo_max: per_repo_success.values().copied().max().unwrap_or(0),
+        verified_negative_families,
+        decisive_families: decisive,
+        wilson_lb,
+        wilson_ub,
+        signature_recurrence_families: recurrence_families,
+        last_recurrence_epoch,
+        lineage_degree: neighbours.len(),
+        distinct_success_tasks: success_tasks.len(),
+        explicit_citations,
+        last_corroborated_epoch,
+        evidence_resolves: evidence_resolves(index, lesson_idx),
+        uncorroborated: last_corroborated_epoch.is_none(),
+        last_review_epoch,
+        negatives_after_review,
+        successes_after_review,
+        top_contributor,
+    }
+}
+
+/// Whether every path-shaped reference in the lesson's evidence
+/// still resolves (§3.1 `evidence_resolves`). Evidence here is the
+/// birth-label evidence string; tokens that look like repo-relative
+/// paths (contain `/`, no scheme) are checked against the repo
+/// root. Non-path evidence (a review's name and date) has nothing
+/// to resolve and does not fail the check.
+pub fn evidence_resolves(index: &FleetIndex, lesson_idx: usize) -> bool {
+    let lesson = &index.lessons[lesson_idx];
+    let root = match index.repo(&lesson.repo) {
+        Some(r) => r.root.clone(),
+        None => return false,
+    };
+    for tok in lesson.label.evidence.split_whitespace() {
+        let t = tok.trim_matches(|c: char| ",;()[]{}\"'".contains(c));
+        if t.contains('/') && !t.contains("://") && !t.starts_with('/') {
+            if !root.join(t).exists() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// One conjunct's verdict in an eligibility evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Conjunct {
+    /// Rule ID (`P-1`…`P-6`, `R-1`…).
+    pub id: String,
+    /// Whether the conjunct is met.
+    pub met: bool,
+    /// The measured values behind the verdict.
+    pub detail: String,
+}
+
+/// The mechanical promotion conjuncts P-1…P-4 (§3.2). P-5
+/// (executable generality) and P-6 (target readiness) are human /
+/// decision-time acts: they are returned unmet with the detail
+/// naming what the decider must supply, so a caller can never
+/// mistake mechanical eligibility for candidacy.
+pub fn promotion_conjuncts(signals: &LessonSignals, th: &ThresholdSet) -> Vec<Conjunct> {
+    let p1 = match signals.active_days {
+        Some(days) => Conjunct {
+            id: "P-1".to_string(),
+            met: days >= th.promote_min_active_days
+                && signals.linked_families >= th.promote_min_linked_families,
+            detail: format!(
+                "active {days}d (need {}d), linked families {} (need {})",
+                th.promote_min_active_days,
+                signals.linked_families,
+                th.promote_min_linked_families
+            ),
+        },
+        None => Conjunct {
+            id: "P-1".to_string(),
+            met: false,
+            detail: "active period unproven: no genesis or review event in the ledger"
+                .to_string(),
+        },
+    };
+    let cross_repo = signals.verified_success_families >= th.promote_min_success_families
+        && signals.success_repos >= th.promote_success_min_repos;
+    let single_repo = signals.success_single_repo_max >= th.promote_success_single_repo_families;
+    let p2 = Conjunct {
+        id: "P-2".to_string(),
+        met: (cross_repo || single_repo) && signals.wilson_lb >= th.promote_wilson_lb,
+        detail: format!(
+            "verified success families {} across {} repos (need {} in {} repos, or {} in one); wilson_lb {:.3} (need {:.2})",
+            signals.verified_success_families,
+            signals.success_repos,
+            th.promote_min_success_families,
+            th.promote_success_min_repos,
+            th.promote_success_single_repo_families,
+            signals.wilson_lb,
+            th.promote_wilson_lb
+        ),
+    };
+    let p3 = Conjunct {
+        id: "P-3".to_string(),
+        met: signals.signature_recurrence_families >= th.promote_recurrence_families
+            || signals.lineage_degree >= th.promote_lineage_degree
+            || signals.distinct_success_tasks >= th.promote_distinct_tasks,
+        detail: format!(
+            "recurrence families {} (need {}), lineage degree {} (need {}), distinct success tasks {} (need {})",
+            signals.signature_recurrence_families,
+            th.promote_recurrence_families,
+            signals.lineage_degree,
+            th.promote_lineage_degree,
+            signals.distinct_success_tasks,
+            th.promote_distinct_tasks
+        ),
+    };
+    let p4 = Conjunct {
+        id: "P-4".to_string(),
+        met: signals.verified_negative_families <= th.promote_negative_ceiling
+            && signals.negatives_after_review == 0,
+        detail: format!(
+            "verified negative families {} (ceiling {}), {} after the last recorded review",
+            signals.verified_negative_families,
+            th.promote_negative_ceiling,
+            signals.negatives_after_review
+        ),
+    };
+    let p5 = Conjunct {
+        id: "P-5".to_string(),
+        met: false,
+        detail: "executable generality is a gate-reviewer confirmation, supplied at decision time".to_string(),
+    };
+    let p6 = Conjunct {
+        id: "P-6".to_string(),
+        met: false,
+        detail: "a §4 target class must be named at decision time".to_string(),
+    };
+    vec![p1, p2, p3, p4, p5, p6]
+}
+
+/// True when the mechanical promotion conjuncts (P-1…P-4) all hold.
+pub fn promotion_mechanically_eligible(signals: &LessonSignals, th: &ThresholdSet) -> bool {
+    promotion_conjuncts(signals, th)[..4].iter().all(|c| c.met)
+}
+
+/// The relegation grounds R-1…R-4 (§3.3) as mechanical verdicts.
+/// R-5 (duplicate cluster) is a reviewer judgement with no
+/// mechanical form in v1 and is never emitted here.
+pub fn relegation_grounds(
+    index: &FleetIndex,
+    lesson_idx: usize,
+    signals: &LessonSignals,
+    th: &ThresholdSet,
+    now_epoch: i64,
+) -> Vec<Conjunct> {
+    let lesson = &index.lessons[lesson_idx];
+    let lc = index.lifecycle.by_uid.get(&lesson.uid);
+    let mut out = Vec::new();
+
+    // R-1 supersession: a named successor that is healthy. The
+    // claim-by-claim coverage attestation is a decision-time act;
+    // the ground reports eligibility pending that attestation.
+    let r1 = match lc.and_then(|l| l.successor_uid.clone()) {
+        Some(succ_uid) => {
+            match index.lessons.iter().position(|l| l.uid == succ_uid) {
+                Some(si) => {
+                    let succ_lc = index.lifecycle.by_uid.get(&succ_uid);
+                    let succ_signals = compute_signals(index, si, now_epoch);
+                    let live_days = succ_lc
+                        .and_then(|l| l.active_since_epoch)
+                        .map(|s| (now_epoch - s) / 86_400)
+                        .unwrap_or(0);
+                    let doubled = matches!(
+                        lc.and_then(|l| l.severity),
+                        Some(Severity::S0) | Some(Severity::S1)
+                    );
+                    let (need_days, health) = if doubled {
+                        (
+                            th.relegate_successor_doubled_days,
+                            live_days >= th.relegate_successor_doubled_days
+                                && succ_signals.verified_success_families
+                                    >= th.relegate_successor_min_families,
+                        )
+                    } else {
+                        (
+                            th.relegate_successor_min_days,
+                            live_days >= th.relegate_successor_min_days
+                                || succ_signals.verified_success_families
+                                    >= th.relegate_successor_min_families,
+                        )
+                    };
+                    Conjunct {
+                        id: "R-1".to_string(),
+                        met: health,
+                        detail: format!(
+                            "successor {succ_uid} live {live_days}d (need {need_days}d{}) with {} verified success families (need {}); claim-by-claim coverage attested at decision time",
+                            if doubled { " and" } else { " or" },
+                            succ_signals.verified_success_families,
+                            th.relegate_successor_min_families
+                        ),
+                    }
+                }
+                None => Conjunct {
+                    id: "R-1".to_string(),
+                    met: false,
+                    detail: format!("successor {succ_uid} is not an indexed lesson"),
+                },
+            }
+        }
+        None => Conjunct {
+            id: "R-1".to_string(),
+            met: false,
+            detail: "no successor named".to_string(),
+        },
+    };
+    out.push(r1);
+
+    // R-2 negative accumulation.
+    out.push(Conjunct {
+        id: "R-2".to_string(),
+        met: signals.decisive_families >= th.r2_min_decisive
+            && signals.verified_negative_families >= th.r2_min_negative
+            && signals.successes_after_review == 0
+            && signals.wilson_ub < th.r2_wilson_ub,
+        detail: format!(
+            "decisive {} (need {}), verified negatives {} (need {}), successes since review {}, wilson_ub {:.3} (need < {:.2})",
+            signals.decisive_families,
+            th.r2_min_decisive,
+            signals.verified_negative_families,
+            th.r2_min_negative,
+            signals.successes_after_review,
+            signals.wilson_ub,
+            th.r2_wilson_ub
+        ),
+    });
+
+    // R-3 uncorroborated dormancy (relegation-only, forever barred
+    // as a deletion ground, §6.4).
+    let quiet = signals
+        .last_corroborated_epoch
+        .map(|e| now_epoch - e >= th.r3_dormancy_days * 86_400)
+        .unwrap_or(true);
+    let sole = sole_coverage(index, lesson_idx);
+    out.push(Conjunct {
+        id: "R-3".to_string(),
+        met: signals.active_days.map(|d| d >= th.r3_dormancy_days).unwrap_or(false)
+            && quiet
+            && signals.lineage_degree <= th.r3_lineage_degree_max
+            && !sole,
+        detail: format!(
+            "active {:?}d (need {}d), corroboration quiet {quiet}, lineage degree {} (max {}), sole coverage {sole}; label is 'uncorroborated', never 'unused'",
+            signals.active_days,
+            th.r3_dormancy_days,
+            signals.lineage_degree,
+            th.r3_lineage_degree_max
+        ),
+    });
+
+    // R-4 stale or broken evidence. The two-consecutive-builds and
+    // 180-day conditions are enforced at decision time from the
+    // proposal history; the ground fires on broken evidence now.
+    out.push(Conjunct {
+        id: "R-4".to_string(),
+        met: !signals.evidence_resolves,
+        detail: "evidence references do not all resolve (2-build + 180-day conditions checked at decision time)".to_string(),
+    });
+
+    out
+}
+
+/// True when no other lesson shares any task or signature with
+/// this one (sole standing coverage, §3.3 hard block input).
+pub fn sole_coverage(index: &FleetIndex, lesson_idx: usize) -> bool {
+    let lineage = &index.lineage;
+    let tasks: BTreeSet<&String> = lineage
+        .lesson_tasks
+        .iter()
+        .filter(|(i, _)| *i == lesson_idx)
+        .map(|(_, t)| t)
+        .collect();
+    let sigs: BTreeSet<&String> = lineage
+        .lesson_signatures
+        .iter()
+        .filter(|(i, _, _)| *i == lesson_idx)
+        .map(|(_, s, _)| s)
+        .collect();
+    if tasks.is_empty() && sigs.is_empty() {
+        return false; // covers nothing structurally: not sole coverage of anything
+    }
+    let shared_task = lineage
+        .lesson_tasks
+        .iter()
+        .any(|(i, t)| *i != lesson_idx && tasks.contains(t));
+    let shared_sig = lineage
+        .lesson_signatures
+        .iter()
+        .any(|(i, s, _)| *i != lesson_idx && sigs.contains(s));
+    !shared_task && !shared_sig
+}
+
+/// The §3.3 hard blocks to relegation, as named strings (empty =
+/// no block). Severity and authority consequences are the gate's
+/// to apply; the blocks themselves are mechanical.
+pub fn relegation_blocks(
+    index: &FleetIndex,
+    lesson_idx: usize,
+    signals: &LessonSignals,
+    th: &ThresholdSet,
+    now_epoch: i64,
+) -> Vec<String> {
+    let lesson = &index.lessons[lesson_idx];
+    let lc = match index.lifecycle.by_uid.get(&lesson.uid) {
+        Some(l) => l,
+        None => return vec!["no lifecycle projection".to_string()],
+    };
+    let mut blocks = Vec::new();
+    if lc.disputed {
+        blocks.push("lesson is disputed (open contradiction review)".to_string());
+    }
+    if lc.state == LifecycleState::Promoted {
+        blocks.push("lesson is the provenance of a live promoted artefact".to_string());
+    }
+    if lc.severity.is_none() {
+        blocks.push("severity unclassified: classification is required before relegation".to_string());
+    }
+    if matches!(lc.severity, Some(Severity::S0))
+        && sole_coverage(index, lesson_idx)
+    {
+        blocks.push("S0 lesson with sole signature coverage".to_string());
+    }
+    if let Some(last) = signals.last_recurrence_epoch {
+        if now_epoch - last < th.sig_recurrence_block_days * 86_400 {
+            blocks.push("signature recurred within the last 180 days".to_string());
+        }
+    }
+    if let Some(until) = lc.r3_immune_until_epoch {
+        if now_epoch < until {
+            blocks.push("recurrence-prone: R-3 immunity in force (§5.3)".to_string());
+        }
+    }
+    blocks
+}

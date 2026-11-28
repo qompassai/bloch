@@ -280,6 +280,14 @@ pub struct LessonEntry {
     pub uid: String,
 }
 
+impl LessonEntry {
+    /// The lesson's primary task key for family accounting
+    /// (empty when the lesson carries no task).
+    pub fn task_key(&self) -> String {
+        self.task.clone().unwrap_or_default()
+    }
+}
+
 /// Per-section tracker counts from CHECKLIST.md.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackerSection {
@@ -384,10 +392,29 @@ pub struct LineageIndex {
     pub outcome_tasks: Vec<(usize, String)>,
 }
 
+/// One fail-event record retained in the index: the evidence for
+/// `lesson→derived_from→signature` lineage edges and, from the
+/// lifecycle build on, for signature-recurrence signals (§3.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptFail {
+    /// Content label of the fail event.
+    pub label: ContentLabel,
+    /// Owning repo name.
+    pub repo: String,
+    /// Failure signature.
+    pub signature: String,
+    /// Roadmap task.
+    pub task: String,
+    /// Event time, epoch seconds (0 when unparseable).
+    pub ts_epoch: i64,
+}
+
 /// The fleet index: a pure projection of the files, rebuilt wholesale.
 /// Two builds over the same files produce identical query answers.
 #[derive(Debug, Clone)]
 pub struct FleetIndex {
+    /// Fail events (lineage + lifecycle signal evidence).
+    pub attempt_fails: Vec<AttemptFail>,
     /// Indexed memory entries.
     pub entries: Vec<MemoryEntry>,
     /// Indexed ideas.
@@ -570,9 +597,9 @@ impl FleetIndex {
         let mut ledger_inputs: Vec<(String, Vec<crate::lifecycle::LifecycleEvent>)> = Vec::new();
         let mut uid_ordinals: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
-        // (repo, task, signature, content label) of fail events, the
-        // evidence for lesson→derived_from→signature edges.
-        let mut attempt_fails: Vec<(String, String, String, ContentLabel)> = Vec::new();
+        // Fail events, the evidence for lesson→derived_from→signature
+        // edges and lifecycle recurrence signals.
+        let mut attempt_fails: Vec<AttemptFail> = Vec::new();
 
         for root_raw in &config.roots {
             let root = guard_root(root_raw)?;
@@ -716,12 +743,13 @@ impl FleetIndex {
             // Fail events for this repo (lineage edge evidence).
             for ev in read_attempts(&root) {
                 if ev.event == "fail" && !ev.signature.is_empty() {
-                    attempt_fails.push((
-                        name.clone(),
-                        ev.task.clone(),
-                        ev.signature.clone(),
-                        ev.content_label,
-                    ));
+                    attempt_fails.push(AttemptFail {
+                        label: ev.content_label,
+                        repo: name.clone(),
+                        signature: ev.signature.clone(),
+                        task: ev.task.clone(),
+                        ts_epoch: crate::roadmap::parse_iso8601_utc(&ev.ts).unwrap_or(0),
+                    });
                 }
             }
 
@@ -769,12 +797,12 @@ impl FleetIndex {
         for (idx, lesson) in lessons.iter().enumerate() {
             if let Some(task) = &lesson.task {
                 lesson_tasks.push((idx, task.clone()));
-                for (repo, ev_task, sig, label) in &attempt_fails {
-                    if repo == &lesson.repo
-                        && ev_task == task
-                        && !lesson_signatures.contains(&(idx, sig.clone(), *label))
+                for f in &attempt_fails {
+                    if f.repo == lesson.repo
+                        && &f.task == task
+                        && !lesson_signatures.contains(&(idx, f.signature.clone(), f.label))
                     {
-                        lesson_signatures.push((idx, sig.clone(), *label));
+                        lesson_signatures.push((idx, f.signature.clone(), f.label));
                     }
                 }
             }
@@ -803,6 +831,7 @@ impl FleetIndex {
         let lifecycle = crate::lifecycle::project_lifecycle(&lesson_keys, &ledger_inputs);
 
         Ok(FleetIndex {
+            attempt_fails,
             entries,
             ideas,
             lessons,
@@ -2745,6 +2774,158 @@ mod tests {
         assert_ne!(h1, h2, "a material text change must change the hash");
         let h3 = crate::lifecycle::content_hash("body one \n", &stamp);
         assert_eq!(h1, h3, "trailing-space reflow must not change the hash");
+    }
+
+    // --- lifecycle signal engine (SPEC bloch-lifecycle B-2) -----------
+
+    /// repo_s: one attempt-fix lesson on R-501 derived from SIG_S,
+    /// the same signature failing on R-501..R-504, six verified-ok
+    /// outcomes on R-501, one self-reported ok and one tool-checked
+    /// failure (both must move nothing), and a genesis event.
+    fn signals_fixture() -> Fixture {
+        let base = tmp_root("signals");
+        let repo_s = base.join("repo_s");
+        let repo_empty = base.join("repo_empty");
+        fs::create_dir_all(&repo_empty).unwrap();
+        let mem = repo_s.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(
+            mem.join("archive").join("1700003000-worker-attempt-fix-r-501.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nthe signal lesson body.\n",
+        )
+        .unwrap();
+        let stamp = LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "fixture".to_string(),
+        };
+        let mut lines = Vec::new();
+        for (task, ts) in [
+            ("R-501", "2026-01-05T00:00:00Z"),
+            ("R-502", "2026-02-01T00:00:00Z"),
+            ("R-503", "2026-03-01T00:00:00Z"),
+            ("R-504", "2026-04-01T00:00:00Z"),
+        ] {
+            let mut ev = crate::roadmap::AttemptEvent::new(task, "fail", "worker", &stamp);
+            ev.signature = "sig-s".to_string();
+            ev.ts = ts.to_string();
+            lines.push(crate::roadmap::attempt_to_json(&ev));
+        }
+        fs::write(mem.join("attempts.jsonl"), lines.join("\n") + "\n").unwrap();
+        let outcome = |id: &str, result: &str, verification: &str, epoch: i64| {
+            serde_json::to_string(&serde_json::json!({
+                "outcome_id": id, "server": "phlow", "asked": "fixture run",
+                "result": result, "verification": verification,
+                "skills": [], "task": "R-501",
+                "origin_lane": "general", "content_label": "sfw",
+                "evidence": "fixture gate log", "recorded_at_epoch": epoch
+            }))
+            .unwrap()
+        };
+        let may = 1778000000i64;
+        let mut olines: Vec<String> = (0..6)
+            .map(|i| outcome(&format!("o-s{i}"), "ok", "independently_cross_checked", may + i))
+            .collect();
+        olines.push(outcome("o-self", "ok", "self_reported", may + 10));
+        olines.push(outcome("o-toolneg", "failed", "tool_checked", may + 11));
+        fs::write(base.join("outcomes.jsonl"), olines.join("\n") + "\n").unwrap();
+        let uid = "repo_s:.ai/memory/archive/1700003000-worker-attempt-fix-r-501.md";
+        fs::write(
+            mem.join("lifecycle.jsonl"),
+            lc_event("lc-g", uid, None, "active", "genesis", "2026-01-01T00:00:00Z") + "\n",
+        )
+        .unwrap();
+        Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: repo_s,
+            repo_b: repo_empty,
+        }
+    }
+
+    #[test]
+    fn lifecycle_signals_from_structural_evidence_only() {
+        let fx = signals_fixture();
+        let srv = server(&fx);
+        let idx = srv
+            .index
+            .lessons
+            .iter()
+            .position(|l| l.task.as_deref() == Some("R-501"))
+            .unwrap();
+        let now = crate::roadmap::parse_iso8601_utc("2026-08-01T00:00:00Z").unwrap();
+        let sig = crate::lifecycle::compute_signals(&srv.index, idx, now);
+        assert_eq!(sig.verified_negative_families, 0, "tool_checked failure must not count");
+        assert!(sig.verified_success_families >= 6, "successes {}", sig.verified_success_families);
+        assert_eq!(sig.signature_recurrence_families, 3, "R-502..504 recur, R-501 is the origin");
+        assert!(sig.active_days.unwrap_or(0) >= 30);
+        assert!(!sig.uncorroborated);
+        let th = crate::lifecycle::ThresholdSet::v1();
+        assert!(
+            crate::lifecycle::promotion_mechanically_eligible(&sig, &th),
+            "conjuncts: {:?}",
+            crate::lifecycle::promotion_conjuncts(&sig, &th)
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    fn eligible_signals() -> crate::lifecycle::LessonSignals {
+        crate::lifecycle::LessonSignals {
+            active_days: Some(60),
+            linked_families: 5,
+            linked_repos: 1,
+            verified_success_families: 6,
+            success_repos: 1,
+            success_single_repo_max: 6,
+            verified_negative_families: 0,
+            decisive_families: 6,
+            wilson_lb: 0.65,
+            wilson_ub: 0.99,
+            signature_recurrence_families: 3,
+            last_recurrence_epoch: None,
+            lineage_degree: 3,
+            distinct_success_tasks: 3,
+            explicit_citations: 1,
+            last_corroborated_epoch: Some(1),
+            evidence_resolves: true,
+            uncorroborated: false,
+            last_review_epoch: Some(1),
+            negatives_after_review: 0,
+            successes_after_review: 6,
+            top_contributor: None,
+        }
+    }
+
+    /// One fixture per conjunct (acceptance: a planted ineligible
+    /// lesson refused on each conjunct separately).
+    #[test]
+    fn lifecycle_promotion_conjuncts_fail_separately() {
+        let th = crate::lifecycle::ThresholdSet::v1();
+        let met = |sig: &crate::lifecycle::LessonSignals| -> Vec<bool> {
+            crate::lifecycle::promotion_conjuncts(sig, &th)
+                .iter()
+                .take(4)
+                .map(|c| c.met)
+                .collect()
+        };
+        assert_eq!(met(&eligible_signals()), vec![true, true, true, true]);
+        let mut s1 = eligible_signals();
+        s1.active_days = Some(10);
+        assert_eq!(met(&s1), vec![false, true, true, true], "P-1 only");
+        let mut s2 = eligible_signals();
+        s2.wilson_lb = 0.50;
+        assert_eq!(met(&s2), vec![true, false, true, true], "P-2 only");
+        let mut s3 = eligible_signals();
+        s3.signature_recurrence_families = 0;
+        s3.lineage_degree = 1;
+        s3.distinct_success_tasks = 1;
+        assert_eq!(met(&s3), vec![true, true, false, true], "P-3 only");
+        let mut s4 = eligible_signals();
+        s4.negatives_after_review = 1;
+        assert_eq!(met(&s4), vec![true, true, true, false], "P-4 only");
+        let mut s5 = eligible_signals();
+        s5.active_days = None;
+        assert_eq!(met(&s5), vec![false, true, true, true], "P-1 unproven age");
     }
 
     // --- lineage (spike round 2) -------------------------------------

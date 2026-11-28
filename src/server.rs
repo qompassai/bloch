@@ -18,7 +18,7 @@
 //! gated writes) is unchanged from the hand-rolled era.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +31,7 @@ use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
-use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord};
+use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
     attempt_history, decide_content_label, label_frontmatter, now_epoch, parse_label_frontmatter,
     read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt,
@@ -337,6 +337,31 @@ pub struct IdeaEntry {
     pub statement: String,
 }
 
+/// The derived lineage graph (lineage spike round 2, Owner ruling
+/// 2026-11-28): three edge types derived at index-build time from
+/// fields the records already carry structurally — never inferred
+/// from text, never authored. Indices point into
+/// [`FleetIndex::lessons`] / [`FleetIndex::outcomes`]. Every vec is
+/// sorted at build, so two builds over the same files produce
+/// identical edge sets (the rebuild-identical gate covers them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineageIndex {
+    /// `lesson→task`: (lesson index, roadmap task).
+    pub lesson_tasks: Vec<(usize, String)>,
+    /// `lesson→derived_from→signature`: (lesson index, failure
+    /// signature, content label of the fail event evidencing the
+    /// edge). One entry per distinct evidencing label: traversal
+    /// must clear *every* hop, so an edge is visible to a caller
+    /// only when at least one evidencing fail event is.
+    pub lesson_signatures: Vec<(usize, String, ContentLabel)>,
+    /// `outcome→skill`: (outcome index, skill id).
+    pub outcome_skills: Vec<(usize, String)>,
+    /// `outcome→task`: (outcome index, roadmap task) — only for
+    /// outcomes recorded with the optional `task` field; outcomes
+    /// without it are unjoined by construction.
+    pub outcome_tasks: Vec<(usize, String)>,
+}
+
 /// The fleet index: a pure projection of the files, rebuilt wholesale.
 /// Two builds over the same files produce identical query answers.
 #[derive(Debug, Clone)]
@@ -347,6 +372,13 @@ pub struct FleetIndex {
     pub ideas: Vec<IdeaEntry>,
     /// Indexed lessons.
     pub lessons: Vec<LessonEntry>,
+    /// Derived lineage edges over lessons + outcomes.
+    pub lineage: LineageIndex,
+    /// Outcome records from the configured store (empty when no
+    /// store is configured). The store file stays canonical; this
+    /// is the same rebuildable projection as the rest of the index,
+    /// refreshed on rebuild.
+    pub outcomes: Vec<OutcomeRecord>,
     /// Registered repos.
     pub repos: Vec<FleetRepo>,
 }
@@ -509,6 +541,9 @@ impl FleetIndex {
         let mut repos: Vec<FleetRepo> = Vec::new();
         let mut entries: Vec<MemoryEntry> = Vec::new();
         let mut lessons: Vec<LessonEntry> = Vec::new();
+        // (repo, task, signature, content label) of fail events, the
+        // evidence for lesson→derived_from→signature edges.
+        let mut attempt_fails: Vec<(String, String, String, ContentLabel)> = Vec::new();
 
         for root_raw in &config.roots {
             let root = guard_root(root_raw)?;
@@ -619,6 +654,18 @@ impl FleetIndex {
                 total: st.total,
             });
 
+            // Fail events for this repo (lineage edge evidence).
+            for ev in read_attempts(&root) {
+                if ev.event == "fail" && !ev.signature.is_empty() {
+                    attempt_fails.push((
+                        name.clone(),
+                        ev.task.clone(),
+                        ev.signature.clone(),
+                        ev.content_label,
+                    ));
+                }
+            }
+
             repos.push(FleetRepo {
                 generation,
                 lane,
@@ -641,10 +688,63 @@ impl FleetIndex {
         lessons.sort_by(|a, b| {
             (a.repo.clone(), a.source.clone()).cmp(&(b.repo.clone(), b.source.clone()))
         });
+
+        // Outcome projection: the store file stays canonical; the
+        // index holds the same rebuildable view as every other type.
+        // A corrupt store fails the build — fail-closed, because the
+        // store is evidence and a corrupt line is never a silent skip.
+        let outcomes = match &config.outcomes_path {
+            Some(path) => read_outcomes(path).map_err(|e| {
+                crate::BlochError::GitFailed(format!("outcome store unreadable: {e}"))
+            })?,
+            None => Vec::new(),
+        };
+
+        // Lineage derivation (round 2): edges come only from fields
+        // the records carry structurally — lesson task fields,
+        // fail-event signatures on the same repo+task, outcome skill
+        // lists, and the outcomes' optional task field. Nothing is
+        // inferred from text or co-occurrence.
+        let mut lesson_tasks: Vec<(usize, String)> = Vec::new();
+        let mut lesson_signatures: Vec<(usize, String, ContentLabel)> = Vec::new();
+        for (idx, lesson) in lessons.iter().enumerate() {
+            if let Some(task) = &lesson.task {
+                lesson_tasks.push((idx, task.clone()));
+                for (repo, ev_task, sig, label) in &attempt_fails {
+                    if repo == &lesson.repo
+                        && ev_task == task
+                        && !lesson_signatures.contains(&(idx, sig.clone(), *label))
+                    {
+                        lesson_signatures.push((idx, sig.clone(), *label));
+                    }
+                }
+            }
+        }
+        lesson_signatures.sort_by(|a, b| {
+            (a.0, a.1.as_str(), a.2.as_str()).cmp(&(b.0, b.1.as_str(), b.2.as_str()))
+        });
+        let mut outcome_skills: Vec<(usize, String)> = Vec::new();
+        let mut outcome_tasks: Vec<(usize, String)> = Vec::new();
+        for (idx, rec) in outcomes.iter().enumerate() {
+            for skill in &rec.skills {
+                outcome_skills.push((idx, skill.clone()));
+            }
+            if let Some(task) = &rec.task {
+                outcome_tasks.push((idx, task.clone()));
+            }
+        }
+
         Ok(FleetIndex {
             entries,
             ideas,
             lessons,
+            lineage: LineageIndex {
+                lesson_signatures,
+                lesson_tasks,
+                outcome_skills,
+                outcome_tasks,
+            },
+            outcomes,
             repos,
         })
     }
@@ -682,7 +782,7 @@ fn snippet(text: &str, tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tool surface (13 tools, annotations from birth)
+// Tool surface (14 tools, annotations from birth)
 // ---------------------------------------------------------------------------
 
 mod tools {
@@ -821,6 +921,19 @@ mod tools {
         annotations = read()
     )]
         LessonsSearch,
+        /// Read. Derived-lineage traversal over lessons (lineage spike round 2): exactly one question per call — `signature` asks for all lessons derived from that failure signature; `skill` asks for lessons on tasks where that skill's recorded outcome was negative (failed or abandoned). Edges are derived at index build from structural fields only. Lane law is per-hop: every node and evidencing edge on a path must be visible to the caller's clearance, and counts cover visible paths only — a general-only caller never learns restricted material exists.
+        #[tool(
+        name = "lessons_lineage",
+        schema = obj(json!({
+                "signature": s("Failure signature: lessons derived from it (question 1)."),
+                "skill": s("Skill id: lessons on tasks where its outcome was negative (question 2)."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+            }), vec![]),
+        annotations = read()
+    )]
+        LessonsLineage,
         /// Read. Roadmap rollup for one repo (.ai/roadmap.md): % green per phase, next open task, live attempts with elapsed time, recent lessons.
         #[tool(
         name = "roadmap_state",
@@ -847,6 +960,7 @@ mod tools {
                 "verification": e("Verification.", vec!["self_reported", "tool_checked", "independently_cross_checked", "owner_judged"]),
                 "cost": {"type": "object", "description": "Run cost (0 = unmetered).", "properties": {"wall_secs": {"type": "integer", "minimum": 0}, "tokens": {"type": "integer", "minimum": 0}, "disk_bytes": {"type": "integer", "minimum": 0}}, "additionalProperties": false},
                 "skills": {"type": "array", "description": "Skill ids.", "items": {"type": "string"}},
+                "task": s("Optional roadmap task id (R-###) the run served; absent = unjoined."),
                 "origin_lane": e("Birth lane.", vec!["general", "restricted", "qompassai", "ntranch"]),
                 "content_label": e("Birth label.", vec!["sfw", "nsfw"]),
                 "evidence": s("Label evidence (required, never empty).")
@@ -869,7 +983,7 @@ mod tools {
     }
 }
 
-/// The 13 tool definitions with full schemas and MCP annotations.
+/// The 14 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
     tools::Tool::definitions()
 }
@@ -977,6 +1091,7 @@ impl McpServer {
             "idea_lookup" => self.tool_idea_lookup(args),
             "idea_register" => self.tool_idea_register(args),
             "lessons_search" => self.tool_lessons_search(args),
+            "lessons_lineage" => self.tool_lessons_lineage(args),
             "roadmap_state" => self.tool_roadmap_state(args),
             "roadmap_rollup" => self.tool_roadmap_rollup(args),
             "outcome_record" => self.tool_outcome_record(args),
@@ -1567,6 +1682,99 @@ impl McpServer {
         }))
     }
 
+    /// The lineage traversal (round 2). Per-hop lane law: a path
+    /// counts only when *every* node and evidencing edge on it is
+    /// visible to the caller's clearance, and `count` is the number
+    /// of visible answers — never the number that exist. A caller
+    /// without clearance therefore cannot distinguish "no lineage"
+    /// from "lineage they may not see", by construction.
+    fn tool_lessons_lineage(&mut self, args: &serde_json::Value) -> ToolResult {
+        let signature = arg_str(args, "signature");
+        let skill = arg_str(args, "skill");
+        let (question, key) = match (signature, skill) {
+            (Some(sig), None) => ("signature", sig),
+            (None, Some(skill)) => ("skill", skill),
+            _ => {
+                return Err(String::from(McpRefusal::InvalidParams(
+                    "exactly one of 'signature' or 'skill' is required".to_string(),
+                )));
+            }
+        };
+        let clearance = self.clearance_for(args);
+        let limit = arg_limit(args);
+        let lineage = &self.index.lineage;
+
+        // Walk the derived edges to the set of answering lessons,
+        // filtering at every hop.
+        let mut matched: BTreeSet<usize> = BTreeSet::new();
+        let mut tasks: BTreeSet<String> = BTreeSet::new();
+        if question == "signature" {
+            // lesson →(evidenced by a visible fail event)→ signature.
+            for (idx, sig, ev_label) in &lineage.lesson_signatures {
+                if sig == &key
+                    && clearance.can_see(*ev_label)
+                    && clearance.can_see(self.index.lessons[*idx].label.content_label)
+                {
+                    matched.insert(*idx);
+                }
+            }
+        } else {
+            // skill ← outcome (visible, negative, task-joined) → task
+            // → lesson (visible). An outcome without the task field
+            // is unjoined and contributes nothing — never a guess.
+            let negative: BTreeSet<usize> = lineage
+                .outcome_skills
+                .iter()
+                .filter(|(_, s)| s == &key)
+                .map(|(idx, _)| *idx)
+                .filter(|idx| {
+                    let rec = &self.index.outcomes[*idx];
+                    clearance.can_see(rec.content_label)
+                        && matches!(rec.result, OutcomeResult::Failed | OutcomeResult::Abandoned)
+                })
+                .collect();
+            for (idx, task) in &lineage.outcome_tasks {
+                if negative.contains(idx) {
+                    tasks.insert(task.clone());
+                }
+            }
+            for (idx, task) in &lineage.lesson_tasks {
+                if tasks.contains(task)
+                    && clearance.can_see(self.index.lessons[*idx].label.content_label)
+                {
+                    matched.insert(*idx);
+                }
+            }
+        }
+
+        let count = matched.len();
+        let lessons: Vec<serde_json::Value> = matched
+            .iter()
+            .take(limit)
+            .map(|idx| {
+                let l = &self.index.lessons[*idx];
+                serde_json::json!({
+                    "content_label": l.label.content_label.as_str(),
+                    "id": format!("{}:{}", l.repo, l.source),
+                    "origin_lane": l.label.origin_lane.as_str(),
+                    "repo": l.repo,
+                    "scope": l.scope.as_str(),
+                    "source": l.source,
+                    "subject": l.subject,
+                    "task": l.task,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "count": count,
+            "key": key,
+            "lessons": lessons,
+            "question": question,
+            "returned": lessons.len(),
+            "tasks": tasks.iter().collect::<Vec<_>>(),
+        }))
+    }
+
     fn tool_outcome_record(&mut self, args: &serde_json::Value) -> ToolResult {
         let path = self.config.outcomes_path.clone().ok_or_else(|| {
             String::from(McpRefusal::OutcomesNotConfigured(
@@ -2038,7 +2246,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -2058,6 +2266,7 @@ mod tests {
             "idea_lookup",
             "idea_register",
             "lessons_search",
+            "lessons_lineage",
             "roadmap_state",
             "roadmap_rollup",
             "outcome_record",
@@ -2197,6 +2406,364 @@ mod tests {
         srv.rebuild().unwrap();
         let after = call(&mut srv, "memory_search", q);
         assert_eq!(before, after, "rebuild must not change answers");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- lineage (spike round 2) -------------------------------------
+
+    const SIG_A: &str = "cargo test | E0308 | mismatched types";
+    const SIG_B: &str = "cargo build | E0277 | trait bound not satisfied";
+
+    /// Lineage fixture with known-by-construction answers. repo_c
+    /// (general lane) holds four sfw attempt-fix lessons (R-101..104),
+    /// two fail events (R-101/SIG_A labelled sfw, R-102/SIG_B
+    /// labelled nsfw), and an outcome store written to the fixture
+    /// base: tiger-style-rust failed on R-101 (sfw), was ok on R-103,
+    /// failed on R-104 (nsfw), and was abandoned unjoined (no task);
+    /// tiger-style-lua failed on R-102 (sfw); lucky-skill was ok on
+    /// R-103. Every derived edge is therefore enumerable by hand.
+    fn lineage_fixture() -> Fixture {
+        let base = tmp_root("lineage");
+        let repo_c = base.join("repo_c");
+        let repo_empty = base.join("repo_empty");
+        fs::create_dir_all(&repo_empty).unwrap();
+        let mem = repo_c.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("inbox")).unwrap();
+        for (task, body) in [
+            ("r-101", "fix the mismatched types lesson"),
+            ("r-102", "fix the trait bound lesson"),
+            ("r-103", "lesson for the lucky task"),
+            ("r-104", "lesson whose only joining outcome is nsfw"),
+        ] {
+            fs::write(
+                mem.join("inbox")
+                    .join(format!("1700000000-worker-attempt-fix-{task}.md")),
+                format!(
+                    "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\n{body}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let stamp = |label: ContentLabel| LabelStamp {
+            origin_lane: Lane::General,
+            content_label: label,
+            evidence: "fixture".to_string(),
+        };
+        let mut ev_a =
+            crate::roadmap::AttemptEvent::new("R-101", "fail", "worker", &stamp(ContentLabel::Sfw));
+        ev_a.signature = SIG_A.to_string();
+        let mut ev_b = crate::roadmap::AttemptEvent::new(
+            "R-102",
+            "fail",
+            "worker",
+            &stamp(ContentLabel::Nsfw),
+        );
+        ev_b.signature = SIG_B.to_string();
+        fs::write(
+            mem.join("attempts.jsonl"),
+            format!(
+                "{}\n{}\n",
+                crate::roadmap::attempt_to_json(&ev_a),
+                crate::roadmap::attempt_to_json(&ev_b)
+            ),
+        )
+        .unwrap();
+        let outcome = |id: &str,
+                       skills: &[&str],
+                       result: &str,
+                       task: Option<&str>,
+                       lane: &str,
+                       label: &str| {
+            let mut v = serde_json::json!({
+                "outcome_id": id,
+                "server": "phlow",
+                "asked": "fixture run",
+                "result": result,
+                "verification": "tool_checked",
+                "skills": skills,
+                "origin_lane": lane,
+                "content_label": label,
+                "evidence": "fixture gate log",
+                "recorded_at_epoch": 1791300092
+            });
+            if let Some(t) = task {
+                v["task"] = serde_json::json!(t);
+            }
+            serde_json::to_string(&v).unwrap()
+        };
+        let lines = [
+            outcome(
+                "o-neg-sfw",
+                &["tiger-style-rust"],
+                "failed",
+                Some("R-101"),
+                "general",
+                "sfw",
+            ),
+            outcome(
+                "o-ok",
+                &["tiger-style-rust"],
+                "ok",
+                Some("R-103"),
+                "general",
+                "sfw",
+            ),
+            outcome(
+                "o-neg-nsfw",
+                &["tiger-style-rust"],
+                "failed",
+                Some("R-104"),
+                "restricted",
+                "nsfw",
+            ),
+            outcome(
+                "o-unjoined",
+                &["tiger-style-rust"],
+                "abandoned",
+                None,
+                "general",
+                "sfw",
+            ),
+            outcome(
+                "o-lua",
+                &["tiger-style-lua"],
+                "failed",
+                Some("R-102"),
+                "general",
+                "sfw",
+            ),
+            outcome(
+                "o-lucky",
+                &["lucky-skill"],
+                "ok",
+                Some("R-103"),
+                "general",
+                "sfw",
+            ),
+        ];
+        fs::write(base.join("outcomes.jsonl"), lines.join("\n") + "\n").unwrap();
+        Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: repo_c,
+            repo_b: repo_empty,
+        }
+    }
+
+    fn lineage_call(srv: &mut McpServer, args: serde_json::Value) -> serde_json::Value {
+        let resp = call(srv, "lessons_lineage", args);
+        assert!(
+            !is_error(&resp),
+            "lineage call failed: {}",
+            result_text(&resp)
+        );
+        resp["result"]["structuredContent"].clone()
+    }
+
+    #[test]
+    fn lineage_derived_edges_match_the_hand_checked_set() {
+        // Precision gate: the fixture's complete derived edge set,
+        // hand-checked against the source records by construction —
+        // 15 of 15 edges exactly as enumerated (100% ≥ 90% target).
+        let fx = lineage_fixture();
+        let srv = server(&fx);
+        let lin = &srv.index.lineage;
+        assert_eq!(
+            lin.lesson_tasks,
+            vec![
+                (0, "R-101".to_string()),
+                (1, "R-102".to_string()),
+                (2, "R-103".to_string()),
+                (3, "R-104".to_string()),
+            ]
+        );
+        assert_eq!(
+            lin.lesson_signatures,
+            vec![
+                (0, SIG_A.to_string(), ContentLabel::Sfw),
+                (1, SIG_B.to_string(), ContentLabel::Nsfw),
+            ]
+        );
+        assert_eq!(
+            lin.outcome_skills,
+            vec![
+                (0, "tiger-style-rust".to_string()),
+                (1, "tiger-style-rust".to_string()),
+                (2, "tiger-style-rust".to_string()),
+                (3, "tiger-style-rust".to_string()),
+                (4, "tiger-style-lua".to_string()),
+                (5, "lucky-skill".to_string()),
+            ]
+        );
+        // o-unjoined (index 3) contributes no outcome→task edge.
+        assert_eq!(
+            lin.outcome_tasks,
+            vec![
+                (0, "R-101".to_string()),
+                (1, "R-103".to_string()),
+                (2, "R-104".to_string()),
+                (4, "R-102".to_string()),
+                (5, "R-103".to_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_q1_answers_from_signature() {
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        // Positive control: SIG_A's evidencing fail is sfw, so even a
+        // general caller gets the R-101 lesson.
+        let v = lineage_call(&mut srv, serde_json::json!({"signature": SIG_A}));
+        assert_eq!(v["question"], "signature");
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["lessons"][0]["task"], "R-101");
+        // Negative control: an unknown signature answers empty.
+        let v = lineage_call(
+            &mut srv,
+            serde_json::json!({"signature": "cargo test | E9999 | never seen"}),
+        );
+        assert_eq!(v["count"], 0);
+        assert!(v["lessons"].as_array().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_q2_answers_from_negative_skill_outcomes() {
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        // Positive control (general caller): only the sfw negative
+        // outcome joins — R-101. The ok outcome on R-103 and the
+        // unjoined abandoned outcome contribute nothing.
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "tiger-style-rust"}));
+        assert_eq!(v["question"], "skill");
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["lessons"][0]["task"], "R-101");
+        assert_eq!(v["tasks"], serde_json::json!(["R-101"]));
+        // Another skill's negative outcome joins its own task.
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "tiger-style-lua"}));
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["lessons"][0]["task"], "R-102");
+        // Negative controls: a skill with only an ok outcome, and a
+        // skill with no outcomes at all, both answer empty.
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "lucky-skill"}));
+        assert_eq!(v["count"], 0);
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "never-used"}));
+        assert_eq!(v["count"], 0);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_per_hop_clearance_blocks_lane_leaks() {
+        // Adversarial set: every restricted hop must be invisible to
+        // a general caller — in the lessons AND in the counts.
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        // Q1: SIG_B's only evidencing fail event is nsfw-labelled.
+        // The lesson itself is sfw, yet a general caller must see
+        // nothing — not even a count of 1.
+        let v = lineage_call(&mut srv, serde_json::json!({"signature": SIG_B}));
+        assert_eq!(
+            v["count"], 0,
+            "general caller learned a restricted edge exists"
+        );
+        assert!(v["lessons"].as_array().unwrap().is_empty());
+        // A cleared caller walks the same edge.
+        let v = lineage_call(
+            &mut srv,
+            serde_json::json!({"signature": SIG_B, "clearance": "all"}),
+        );
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["lessons"][0]["task"], "R-102");
+        // Q2: R-104's only joining outcome is nsfw. General count
+        // stays 1 (R-101 only); the cleared count is 2.
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "tiger-style-rust"}));
+        assert_eq!(v["count"], 1);
+        let v = lineage_call(
+            &mut srv,
+            serde_json::json!({"skill": "tiger-style-rust", "clearance": "all"}),
+        );
+        assert_eq!(v["count"], 2);
+        let tasks: Vec<&str> = v["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["task"].as_str().unwrap())
+            .collect();
+        assert_eq!(tasks, vec!["R-101", "R-104"]);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_rebuild_identical_answers_and_edges() {
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        let edges_before = srv.index.lineage.clone();
+        let q1 = lineage_call(&mut srv, serde_json::json!({"signature": SIG_A}));
+        let q2 = lineage_call(
+            &mut srv,
+            serde_json::json!({"skill": "tiger-style-rust", "clearance": "all"}),
+        );
+        srv.rebuild().unwrap();
+        assert_eq!(
+            srv.index.lineage, edges_before,
+            "edge sets must rebuild identically"
+        );
+        let q1_after = lineage_call(&mut srv, serde_json::json!({"signature": SIG_A}));
+        let q2_after = lineage_call(
+            &mut srv,
+            serde_json::json!({"skill": "tiger-style-rust", "clearance": "all"}),
+        );
+        assert_eq!(q1, q1_after);
+        assert_eq!(q2, q2_after);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_sees_a_task_recorded_through_the_write_gate() {
+        // End-to-end: an outcome recorded through outcome_record
+        // with the new field joins after a rebuild — and a malformed
+        // task is refused at the same gate, appending nothing.
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        let bad = serde_json::json!({
+            "outcome_id": "o-bad", "server": "phlow", "asked": "fixture",
+            "result": "failed", "verification": "tool_checked",
+            "skills": ["tiger-style-rust"], "task": "not-a-task",
+            "origin_lane": "general", "content_label": "sfw",
+            "evidence": "fixture gate log"
+        });
+        let resp = call(&mut srv, "outcome_record", bad);
+        assert!(is_error(&resp), "malformed task must refuse");
+        let good = serde_json::json!({
+            "outcome_id": "o-late", "server": "phlow", "asked": "fixture",
+            "result": "failed", "verification": "tool_checked",
+            "skills": ["tiger-style-rust"], "task": "R-103",
+            "origin_lane": "general", "content_label": "sfw",
+            "evidence": "fixture gate log"
+        });
+        let resp = call(&mut srv, "outcome_record", good);
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        assert_eq!(resp["result"]["structuredContent"]["task"], "R-103");
+        srv.rebuild().unwrap();
+        let v = lineage_call(&mut srv, serde_json::json!({"skill": "tiger-style-rust"}));
+        assert_eq!(v["count"], 2, "R-101 + the newly joined R-103");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lineage_requires_exactly_one_question() {
+        let fx = lineage_fixture();
+        let mut srv = server(&fx);
+        let resp = call(&mut srv, "lessons_lineage", serde_json::json!({}));
+        assert!(is_error(&resp));
+        let resp = call(
+            &mut srv,
+            "lessons_lineage",
+            serde_json::json!({"signature": SIG_A, "skill": "tiger-style-rust"}),
+        );
+        assert!(is_error(&resp));
         let _ = fs::remove_dir_all(&fx.base);
     }
 

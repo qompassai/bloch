@@ -1012,6 +1012,7 @@ mod tools {
         name = "lessons_search",
         schema = obj(json!({
                 "query": s("Search text (all tokens match)."),
+                "tier": e("Lifecycle tier (default hot = active + promotion_candidate).", vec!["hot", "cold", "archive", "all"]),
                 "caller": s("Caller name."),
                 "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50}
@@ -1658,9 +1659,44 @@ impl McpServer {
         let clearance = self.clearance_for(args);
         let tokens = query_tokens(&query);
         let limit = arg_limit(args);
+        // Lifecycle tiering (§5.1): the default search is the hot
+        // corpus (active + promotion_candidate); cold, archive, and
+        // captured lessons answer only under their explicit tier.
+        // A containment hold hides the lesson from every caller
+        // except the highest-clearance audit path.
+        let tier = arg_str(args, "tier").unwrap_or_else(|| "hot".to_string());
+        let mut tier_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for l in &self.index.lessons {
+            if !clearance.can_see(l.label.content_label) {
+                continue;
+            }
+            let lc = self.index.lifecycle.by_uid.get(&l.uid);
+            if lc.map(|c| c.containment_hold).unwrap_or(false)
+                && clearance != Clearance::All
+            {
+                continue;
+            }
+            let state = lc
+                .map(|c| c.state)
+                .unwrap_or(crate::lifecycle::LifecycleState::Active);
+            *tier_counts.entry(state.tier()).or_default() += 1;
+        }
         let mut matches = Vec::new();
         for l in &self.index.lessons {
             if !clearance.can_see(l.label.content_label) {
+                continue;
+            }
+            let lc = self.index.lifecycle.by_uid.get(&l.uid);
+            if lc.map(|c| c.containment_hold).unwrap_or(false)
+                && clearance != Clearance::All
+            {
+                continue;
+            }
+            let state = lc
+                .map(|c| c.state)
+                .unwrap_or(crate::lifecycle::LifecycleState::Active);
+            if !crate::lifecycle::tier_includes(&tier, state) {
                 continue;
             }
             let hay = format!("{} {} {}", l.repo, l.source, l.text);
@@ -1670,6 +1706,7 @@ impl McpServer {
             matches.push(serde_json::json!({
                 "content_label": l.label.content_label.as_str(),
                 "id": format!("{}:{}", l.repo, l.source),
+                "lifecycle_state": state.as_str(),
                 "origin_lane": l.label.origin_lane.as_str(),
                 "repo": l.repo,
                 "scope": l.scope.as_str(),
@@ -1677,6 +1714,8 @@ impl McpServer {
                 "source": l.source,
                 "subject": l.subject,
                 "task": l.task,
+                "tier": state.tier(),
+                "uid": l.uid,
             }));
             if matches.len() >= limit {
                 break;
@@ -1734,7 +1773,17 @@ impl McpServer {
                 "fails_total": fails_total,
                 "mean_time_to_green_by_kind": means,
             },
+            // Per-tier counts over the caller's *visible* set only
+            // (§5.1): a caller without clearance cannot infer that
+            // restricted cold/archive lessons exist from totals.
+            "lifecycle_counts": {
+                "archive": tier_counts.get("archive").copied().unwrap_or(0),
+                "captured": tier_counts.get("captured").copied().unwrap_or(0),
+                "cold": tier_counts.get("cold").copied().unwrap_or(0),
+                "hot": tier_counts.get("hot").copied().unwrap_or(0),
+            },
             "matches": matches,
+            "tier": tier,
         }))
     }
 
@@ -1851,18 +1900,58 @@ impl McpServer {
             .take(limit)
             .map(|idx| {
                 let l = &self.index.lessons[*idx];
+                let lc = self.index.lifecycle.by_uid.get(&l.uid);
+                let state = lc
+                    .map(|c| c.state)
+                    .unwrap_or(crate::lifecycle::LifecycleState::Active);
                 serde_json::json!({
                     "content_label": l.label.content_label.as_str(),
                     "id": format!("{}:{}", l.repo, l.source),
+                    "lifecycle_state": state.as_str(),
                     "origin_lane": l.label.origin_lane.as_str(),
+                    "promoted_to": lc.and_then(|c| c.target_artefact.clone()).map(|t| {
+                        serde_json::json!({"home": t.home, "id": t.id, "kind": t.kind, "version": t.version})
+                    }),
                     "repo": l.repo,
                     "scope": l.scope.as_str(),
                     "source": l.source,
                     "subject": l.subject,
                     "task": l.task,
+                    "tier": state.tier(),
+                    "uid": l.uid,
                 })
             })
             .collect();
+        // Tombstone stubs (§6.5): edges that pointed at a deleted
+        // lesson resolve to its stub — for the signature question,
+        // stubs whose signature watch names the queried signature.
+        // A stub is visible only to a caller who could have seen
+        // the lesson itself (clearance continuity, §6.2).
+        let tombstones: Vec<serde_json::Value> = if question == "signature" {
+            self.index
+                .lifecycle
+                .tombstones
+                .iter()
+                .filter(|tb| tb.signature_watch.iter().any(|w| w == &key))
+                .filter(|tb| {
+                    crate::roadmap::ContentLabel::parse(&tb.content_label)
+                        .map(|label| clearance.can_see(label))
+                        .unwrap_or(false)
+                })
+                .map(|tb| {
+                    serde_json::json!({
+                        "content_label": tb.content_label,
+                        "deleted": true,
+                        "lesson_uid": tb.lesson_uid,
+                        "origin_lane": tb.origin_lane,
+                        "reason_class": tb.reason_class,
+                        "replacement_pointer": tb.replacement_pointer,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(serde_json::json!({
             "count": count,
             "key": key,
@@ -1870,6 +1959,7 @@ impl McpServer {
             "question": question,
             "returned": lessons.len(),
             "tasks": tasks.iter().collect::<Vec<_>>(),
+            "tombstones": tombstones,
         }))
     }
 
@@ -2928,6 +3018,132 @@ mod tests {
         assert_eq!(met(&s5), vec![false, true, true, true], "P-1 unproven age");
     }
 
+    // --- lifecycle tiered retrieval (SPEC bloch-lifecycle B-3) --------
+
+    /// repo_t (restricted lane): an nsfw lessons.md (active), one
+    /// sfw and one nsfw attempt-fix lesson relegated to cold by
+    /// ledger, and one sfw active lesson under a containment hold.
+    fn tier_fixture() -> Fixture {
+        let base = tmp_root("tiers");
+        let repo_t = base.join("repo_t");
+        let repo_empty = base.join("repo_empty");
+        fs::create_dir_all(&repo_empty).unwrap();
+        let mem = repo_t.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(repo_t.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        fs::write(
+            mem.join("lessons.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\nsubject: tiered hot lesson\n---\n# Lessons\n\nthe tiered hot lesson body.\n",
+        )
+        .unwrap();
+        for (name, label, body) in [
+            ("1700004000-worker-attempt-fix-r-601.md", "sfw", "the tiered cold sfw lesson body."),
+            ("1700004100-worker-attempt-fix-r-602.md", "nsfw", "the tiered cold nsfw lesson body."),
+            ("1700004200-worker-attempt-fix-r-603.md", "sfw", "the tiered held lesson body."),
+        ] {
+            fs::write(
+                mem.join("archive").join(name),
+                format!("---\norigin_lane: restricted\ncontent_label: {label}\nevidence: fixture\n---\n# Attempt fix\n\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let cold_sfw = "repo_t:.ai/memory/archive/1700004000-worker-attempt-fix-r-601.md";
+        let cold_nsfw = "repo_t:.ai/memory/archive/1700004100-worker-attempt-fix-r-602.md";
+        let held = "repo_t:.ai/memory/archive/1700004200-worker-attempt-fix-r-603.md";
+        let mut hold = serde_json::from_str::<crate::lifecycle::LifecycleEvent>(&lc_event(
+            "lc-hold", held, Some("active"), "active", "policy_containment", "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        hold.flag = Some("containment_hold".to_string());
+        hold.flag_action = Some("set".to_string());
+        hold.decided_by = "pax".to_string();
+        let lines = [
+            lc_event("lc-c1", cold_sfw, Some("active"), "relegated_cold", "uncorroborated", "2026-06-01T00:00:00Z"),
+            lc_event("lc-c2", cold_nsfw, Some("active"), "relegated_cold", "uncorroborated", "2026-06-01T00:00:00Z"),
+            serde_json::to_string(&hold).unwrap(),
+        ];
+        fs::write(mem.join("lifecycle.jsonl"), lines.join("\n") + "\n").unwrap();
+        Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: repo_t,
+            repo_b: repo_empty,
+        }
+    }
+
+    #[test]
+    fn lifecycle_tiers_gate_default_search() {
+        let fx = tier_fixture();
+        let mut srv = server(&fx);
+        // Default (hot): the cold lessons do not answer.
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered cold", "clearance": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        assert!(v["matches"].as_array().unwrap().is_empty(), "cold leaked into hot: {v}");
+        // Explicit cold tier answers, tier-marked.
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered cold", "tier": "cold", "clearance": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        let matches = v["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2, "{v}");
+        assert!(matches.iter().all(|m| m["lifecycle_state"] == "relegated_cold" && m["tier"] == "cold"));
+        // tier="all" recovers every non-deleted lesson incl. captured.
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered", "tier": "all", "clearance": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        assert_eq!(v["matches"].as_array().unwrap().len(), 4, "{v}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// Count-only probe (§5.1, acceptance gate 2): a general caller
+    /// must not be able to infer restricted cold lessons exist —
+    /// neither from matches nor from per-tier counts.
+    #[test]
+    fn lifecycle_counts_do_not_leak_restricted_tiers() {
+        let fx = tier_fixture();
+        let mut srv = server(&fx);
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered", "tier": "cold"}));
+        let v = &resp["result"]["structuredContent"];
+        let matches = v["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "general caller sees only the sfw cold lesson: {v}");
+        assert_eq!(matches[0]["content_label"], "sfw");
+        assert_eq!(v["lifecycle_counts"]["cold"], 1, "count must cover the visible set only");
+        assert_eq!(v["lifecycle_counts"]["hot"], 0, "the nsfw hot lesson is invisible, count included");
+        // The same query cleared sees the truth.
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered", "tier": "cold", "clearance": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        assert_eq!(v["lifecycle_counts"]["cold"], 2);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// A containment hold hides a lesson from general callers even
+    /// when its label is sfw (§2.1); the audit path still sees it.
+    #[test]
+    fn lifecycle_containment_hold_hides_from_general() {
+        let fx = tier_fixture();
+        let mut srv = server(&fx);
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered held", "tier": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        assert!(v["matches"].as_array().unwrap().is_empty(), "held lesson leaked: {v}");
+        let resp = call(&mut srv, "lessons_search", serde_json::json!({"query": "tiered held", "tier": "all", "clearance": "all"}));
+        let v = &resp["result"]["structuredContent"];
+        assert_eq!(v["matches"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// Acceptance gate 6: tiering enabled, the frozen benchmark
+    /// does not regress against the B-0 baseline (0.9697).
+    #[test]
+    fn lifecycle_benchmark_no_regression() {
+        let fx = benchmark_fixture();
+        let mut srv = server(&fx);
+        let result = benchmark_run(&mut srv);
+        assert!(result.leak_failures.is_empty(), "leaks: {:?}", result.leak_failures);
+        assert!(
+            (result.mean_precision_at_10 - 0.9696969696969696).abs() < 1e-9,
+            "precision@10 regressed: {} vs baseline 0.9697",
+            result.mean_precision_at_10
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
     // --- lineage (spike round 2) -------------------------------------
 
     const SIG_A: &str = "cargo test | E0308 | mismatched types";
@@ -3406,10 +3622,15 @@ mod tests {
         let mut srv = server(&fx);
         // Default clearance is general-only; an SFW lesson of restricted
         // origin transfers by content label (§9.1).
+        // The R-201 record is an inbox attempt-fix: under the
+        // lifecycle it is `captured`, so the label-transfer check
+        // runs under tier="all" (the tier a curator queries); the
+        // §9.1 assertion itself — clearance follows content label,
+        // not origin — is unchanged.
         let resp = call(
             &mut srv,
             "lessons_search",
-            serde_json::json!({"query": "cargo generics"}),
+            serde_json::json!({"query": "cargo generics", "tier": "all"}),
         );
         assert!(!is_error(&resp));
         let v = &resp["result"]["structuredContent"];
@@ -3559,7 +3780,7 @@ evidence: cap control fixture
         let resp = call(
             &mut srv,
             "lessons_search",
-            serde_json::json!({"query": "wombats", "clearance": "restricted"}),
+            serde_json::json!({"query": "wombats", "clearance": "restricted", "tier": "all"}),
         );
         let v = &resp["result"]["structuredContent"];
         assert_eq!(v["matches"].as_array().unwrap().len(), 1);

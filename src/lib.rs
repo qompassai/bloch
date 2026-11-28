@@ -2953,6 +2953,28 @@ pub(crate) enum McpRefusal {
     ReadFailed(String),
     #[refusal(code = "unlabelled_outcome")]
     UnlabelledOutcome(String),
+    #[refusal(code = "lifecycle_conjunct_failed")]
+    LifecycleConjunctFailed(String),
+    #[refusal(code = "lifecycle_deletion_refused")]
+    LifecycleDeletionRefused(String),
+    #[refusal(code = "lifecycle_disputed")]
+    LifecycleDisputed(String),
+    #[refusal(code = "lifecycle_hash_mismatch")]
+    LifecycleHashMismatch(String),
+    #[refusal(code = "lifecycle_illegal_transition")]
+    LifecycleIllegalTransition(String),
+    #[refusal(code = "lifecycle_lesson_not_found")]
+    LifecycleLessonNotFound(String),
+    #[refusal(code = "lifecycle_near_duplicate")]
+    LifecycleNearDuplicate(String),
+    #[refusal(code = "lifecycle_not_gatekeeper")]
+    LifecycleNotGatekeeper(String),
+    #[refusal(code = "lifecycle_proposer_is_decider")]
+    LifecycleProposerIsDecider(String),
+    #[refusal(code = "lifecycle_prose_target_refused")]
+    LifecycleProseTargetRefused(String),
+    #[refusal(code = "lifecycle_tombstone_invalid")]
+    LifecycleTombstoneInvalid(String),
 }
 
 /// Promote an inbox entry to a curated memory file.

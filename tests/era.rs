@@ -219,7 +219,10 @@ fn tools_list_requires_modern_meta() {
             "roadmap_state",
             "roadmap_rollup",
             "outcome_record",
-            "outcome_list"
+            "outcome_list",
+            "lifecycle_state",
+            "lifecycle_batch",
+            "lifecycle_decide"
         ]
     );
     srv.shutdown();

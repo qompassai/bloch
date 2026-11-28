@@ -33,9 +33,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
-    attempt_history, decide_content_label, label_frontmatter, now_epoch, parse_label_frontmatter,
-    read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt,
-    TaskStatus,
+    attempt_history, decide_content_label, iso8601_utc, label_frontmatter, now_epoch,
+    parse_label_frontmatter, read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp,
+    Lane, LiveAttempt, TaskStatus,
 };
 use crate::{memory_inbox, memory_promote, run_git, BlochError, McpRefusal, Result};
 
@@ -1079,6 +1079,59 @@ mod tools {
         annotations = read()
     )]
         OutcomeList,
+        /// Read. Lesson lifecycle projection (SPEC bloch-lifecycle): with `uid`, one lesson's state, flags, severity, signals, and ledger history; without, the corpus summary — counts by state, tombstones, flags — computed over the caller's visible set only.
+        #[tool(
+        name = "lifecycle_state",
+        schema = obj(json!({
+                "uid": s("Lesson UID (from lessons_search). Omit for the corpus summary."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec![]),
+        annotations = read()
+    )]
+        LifecycleState,
+        /// Write (gate artefact). Generate a lifecycle proposal batch in the §5.5 shape: header (corpus counts, threshold set, governor warnings, flags), decision items capped at 25 with undecided items carried over from prior batches, blocked items named separately. The system proposes; nothing here performs a transition. The batch JSON is persisted beside the outcome store for carry-over.
+        #[tool(
+        name = "lifecycle_batch",
+        schema = obj(json!({
+                "cadence": e("Batch cadence (deletion review items are quarterly only).", vec!["monthly", "quarterly"]),
+                "batch_id": s("Batch ID (default: derived from the date and cadence)."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec![]),
+        annotations = write()
+    )]
+        LifecycleBatch,
+        /// Gated write. Decide one lifecycle transition for one lesson: the ledger event is appended in the same act as the decision. Gates, in order: lesson + repo resolve; containment-hold and disputed freezes; hash binding (the decision binds to the exact content_hash); proposer != decider for promotion and deletion; decider is pax or owner (deletion, S1 relegation, S0/S1 R-1, severity lowering, and hold-clearing are owner-only); evidence resolves; transition legality (§2.2); per-transition evidence rules (P-1..P-6 for candidacy with prose targets refused, R-grounds for relegation with hard blocks, dwell + two quarterly approvals for class (a)/(b) deletion, tombstone-first always).
+        #[tool(
+        name = "lifecycle_decide",
+        schema = obj(json!({
+                "repo": s("Repo"),
+                "lesson_uid": s("Lesson UID."),
+                "to_state": e("Target state (omit for flag / severity-only events).", vec!["captured", "active", "promotion_candidate", "promoted", "relegated_cold", "archived", "deleted"]),
+                "decided_by": e("Decider.", vec!["pax", "owner"]),
+                "proposed_by": s("Proposer (default signal-engine)."),
+                "content_hash": s("The exact content hash the decision binds to."),
+                "reason_code": e("Reason.", vec!["thresholds_met", "superseded", "negative_evidence", "uncorroborated", "stale_evidence", "artefact_live", "artefact_retired", "signature_recurrence", "duplicate_contained", "invalidated_corrected", "policy_containment", "owner_directed", "remap", "resurrect", "genesis"]),
+                "note": s("Short human reason; never a substitute for evidence."),
+                "evidence": {"type": "array", "description": "Resolvable references: repo-relative paths, outcome IDs, or commit:<sha>.", "items": {"type": "string"}},
+                "severity": e("Severity classification (gate-assigned, §3.4).", vec!["S0", "S1", "S2"]),
+                "successor_uid": s("Successor lesson UID (supersession, deletion class (a))."),
+                "target_artefact": {"type": "object", "description": "Promotion target (kind skill | mcp_tool | gate_clause; prose kinds refused).", "properties": {"kind": {"type": "string"}, "id": {"type": "string"}, "version": {"type": "string"}, "home": {"type": "string"}}, "required": ["kind", "id", "version", "home"], "additionalProperties": false},
+                "rollback": s("Rollback / retirement path (required for promotion)."),
+                "generality_confirmed": {"type": "boolean", "description": "P-5: the decider confirms executable generality."},
+                "coverage_attested": {"type": "boolean", "description": "R-1: the decider attests claim-by-claim successor coverage."},
+                "deletion_class": e("Deletion class (§6.3).", vec!["duplicate_contained", "invalidated_corrected", "policy_containment"]),
+                "deletion_approval": {"type": "boolean", "description": "Record a quarterly deletion approval instead of executing (class (a)/(b) need two, >= 30 days apart)."},
+                "replacement_pointer": s("Tombstone replacement pointer: successor UID (a), correction record (b), policy/gate record (c)."),
+                "summary": s("Tombstone one-line summary (<= 120 chars, mechanism-level; generic for class (c))."),
+                "batch_id": s("The batch carrying the decision."),
+                "flag": e("Flag to set or clear.", vec!["disputed", "containment_hold"]),
+                "flag_action": e("Flag action.", vec!["set", "clear"])
+            }), vec!["repo", "lesson_uid", "decided_by", "content_hash", "reason_code"]),
+        annotations = write()
+    )]
+        LifecycleDecide,
     }
 }
 
@@ -1114,6 +1167,102 @@ fn arg_limit(args: &serde_json::Value) -> usize {
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(1, SEARCH_LIMIT_MAX))
         .unwrap_or(20)
+}
+
+/// The §4.1 allowlist, enforced mechanically: only a skill, an
+/// MCP tool, or a gate clause is a promotion target. Everything
+/// else — wiki, README, essay, AGENTS.md note, dashboard, report,
+/// a renamed lesson — is §4.2 prose and is refused as such.
+fn check_target_kind(t: &crate::lifecycle::TargetArtefact) -> std::result::Result<(), String> {
+    match t.kind.as_str() {
+        "skill" | "mcp_tool" | "gate_clause" => Ok(()),
+        other => Err(String::from(McpRefusal::LifecycleProseTargetRefused(format!(
+            "target kind '{other}' is not an executable artefact (§4.1/§4.2): promotion means execution, not prose"
+        )))),
+    }
+}
+
+/// Promotion binding checks (§4.5 lane law for artefacts): the
+/// artefact's effective label is the strictest source label, so
+/// an nsfw lesson's artefact may never land on a general-lane
+/// surface. When the target home names a registered repo, its
+/// lane decides; a restricted-origin source landing on a
+/// general-facing surface additionally requires the Owner (§5.2).
+fn check_promotion_binding(
+    index: &FleetIndex,
+    lesson: &LessonEntry,
+    target: &crate::lifecycle::TargetArtefact,
+    decided_by: &str,
+) -> std::result::Result<(), String> {
+    let home_repo = index.repos.iter().find(|r| {
+        target.home == r.name || target.home.starts_with(&format!("{}/", r.name))
+    });
+    if let Some(repo) = home_repo {
+        if lesson.label.content_label == ContentLabel::Nsfw && repo.lane == Lane::General {
+            return Err(String::from(McpRefusal::LaneWallRefusal(format!(
+                "nsfw lesson {} cannot promote into a general-lane surface ({})",
+                lesson.uid, target.home
+            ))));
+        }
+        if lesson.label.origin_lane == Lane::Restricted
+            && repo.lane == Lane::General
+            && decided_by != "owner"
+        {
+            return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                "a restricted-origin source landing on a general surface requires the Owner (§5.2)"
+                    .to_string(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shape a batch report for one caller: items, blocked entries,
+/// flags, and header counts are filtered to the caller's visible
+/// set (§5.1 — counts never leak restricted existence).
+fn batch_response(
+    index: &FleetIndex,
+    clearance: Clearance,
+    report: crate::lifecycle::BatchReport,
+    persisted: bool,
+) -> serde_json::Value {
+    let mut report = report;
+    if clearance != Clearance::All {
+        let visible = |uid: &str| {
+            index
+                .lessons
+                .iter()
+                .find(|l| l.uid == uid)
+                .map(|l| clearance.can_see(l.label.content_label))
+                .unwrap_or(false)
+        };
+        report.items.retain(|i| visible(&i.lesson_uid));
+        report.blocked.retain(|(u, _)| visible(u));
+        report.flags.retain(|f| {
+            f.rsplit_once(": ")
+                .map(|(u, _)| visible(u))
+                .unwrap_or(false)
+        });
+        report.unmarked_lessons.retain(|u| visible(u));
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for l in &index.lessons {
+            if !clearance.can_see(l.label.content_label) {
+                continue;
+            }
+            if let Some(lc) = index.lifecycle.by_uid.get(&l.uid) {
+                *counts.entry(lc.state.as_str().to_string()).or_default() += 1;
+            }
+        }
+        report.hot_count = counts.get("active").copied().unwrap_or(0)
+            + counts.get("promotion_candidate").copied().unwrap_or(0);
+        report.counts_by_state = counts;
+    }
+    serde_json::json!({
+        "batch": report.to_json(),
+        "markdown": report.to_markdown(),
+        "persisted": persisted,
+    })
 }
 
 impl McpServer {
@@ -1195,6 +1344,9 @@ impl McpServer {
             "roadmap_rollup" => self.tool_roadmap_rollup(args),
             "outcome_record" => self.tool_outcome_record(args),
             "outcome_list" => self.tool_outcome_list(args),
+            "lifecycle_state" => self.tool_lifecycle_state(args),
+            "lifecycle_batch" => self.tool_lifecycle_batch(args),
+            "lifecycle_decide" => self.tool_lifecycle_decide(args),
             _ => Err(String::from(McpRefusal::UnknownTool(name.to_string()))),
         }
     }
@@ -1963,6 +2115,729 @@ impl McpServer {
         }))
     }
 
+    // --- lifecycle (SPEC bloch-lifecycle) --------------------------------
+
+    /// Resolve (lesson index, repo) for a lifecycle UID in a repo.
+    fn lifecycle_lesson(
+        &self,
+        repo_name: &str,
+        uid: &str,
+    ) -> std::result::Result<(usize, &FleetRepo), String> {
+        let repo = self
+            .index
+            .repo(repo_name)
+            .ok_or_else(|| String::from(McpRefusal::RepoNotFound(repo_name.to_string())))?;
+        let idx = self
+            .index
+            .lessons
+            .iter()
+            .position(|l| l.repo == repo_name && l.uid == uid)
+            .ok_or_else(|| {
+                String::from(McpRefusal::LifecycleLessonNotFound(format!(
+                    "{uid} in repo {repo_name}"
+                )))
+            })?;
+        Ok((idx, repo))
+    }
+
+    /// Lifecycle evidence resolution: a reference resolves when it
+    /// is a repo-relative path that exists, an outcome ID in the
+    /// store, or a `commit:<sha>` reference.
+    fn lifecycle_evidence_ok(&self, repo: &FleetRepo, evidence: &[String]) -> bool {
+        evidence.iter().all(|e| {
+            e.starts_with("commit:")
+                || self.index.outcomes.iter().any(|o| &o.outcome_id == e)
+                || repo.root.join(e).exists()
+        })
+    }
+
+    fn tool_lifecycle_state(&mut self, args: &serde_json::Value) -> ToolResult {
+        use crate::lifecycle::*;
+        let clearance = self.clearance_for(args);
+        if let Some(uid) = arg_str(args, "uid") {
+            let repo_name = uid.split(':').next().unwrap_or("").to_string();
+            let (idx, _repo) = self.lifecycle_lesson(&repo_name, &uid)?;
+            let lesson = &self.index.lessons[idx];
+            let lc = self.index.lifecycle.by_uid.get(&uid);
+            let held = lc.map(|c| c.containment_hold).unwrap_or(false);
+            if !clearance.can_see(lesson.label.content_label)
+                || (held && clearance != Clearance::All)
+            {
+                return Err(String::from(McpRefusal::LifecycleLessonNotFound(uid)));
+            }
+            let now = now_epoch();
+            let signals = compute_signals(&self.index, idx, now);
+            let history: Vec<serde_json::Value> = self
+                .index
+                .lifecycle
+                .events
+                .iter()
+                .filter(|(_, e)| e.lesson_uid == uid)
+                .map(|(repo, e)| {
+                    serde_json::json!({
+                        "batch_id": e.batch_id, "decided_at": e.decided_at,
+                        "decided_by": e.decided_by, "event_id": e.event_id,
+                        "from_state": e.from_state, "note": e.note,
+                        "proposed_by": e.proposed_by, "reason_code": e.reason_code,
+                        "repo": repo, "to_state": e.to_state,
+                    })
+                })
+                .collect();
+            return Ok(serde_json::json!({
+                "content_hash": lesson.content_hash,
+                "content_label": lesson.label.content_label.as_str(),
+                "containment_hold": held,
+                "disputed": lc.map(|c| c.disputed).unwrap_or(false),
+                "origin_lane": lesson.label.origin_lane.as_str(),
+                "repo": lesson.repo,
+                "severity": lc.and_then(|c| c.severity).map(|s| s.as_str()),
+                "signals": signals.to_json(),
+                "source": lesson.source,
+                "state": lc.map(|c| c.state.as_str()).unwrap_or("active"),
+                "successor_uid": lc.and_then(|c| c.successor_uid.clone()),
+                "target_artefact": lc.and_then(|c| c.target_artefact.clone()).map(|t| {
+                    serde_json::json!({"home": t.home, "id": t.id, "kind": t.kind, "version": t.version})
+                }),
+                "tier": lc.map(|c| c.state.tier()).unwrap_or("hot"),
+                "history": history,
+                "uid": uid,
+            }));
+        }
+        // Corpus summary over the caller's visible set only (§5.1).
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut disputed: Vec<String> = Vec::new();
+        let mut holds: Vec<String> = Vec::new();
+        for l in &self.index.lessons {
+            if !clearance.can_see(l.label.content_label) {
+                continue;
+            }
+            let lc = self.index.lifecycle.by_uid.get(&l.uid);
+            let held = lc.map(|c| c.containment_hold).unwrap_or(false);
+            if held && clearance != Clearance::All {
+                continue;
+            }
+            let state = lc.map(|c| c.state).unwrap_or(LifecycleState::Active);
+            *counts.entry(state.as_str().to_string()).or_default() += 1;
+            if lc.map(|c| c.disputed).unwrap_or(false) {
+                disputed.push(l.uid.clone());
+            }
+            if held {
+                holds.push(l.uid.clone());
+            }
+        }
+        let tombstones: Vec<serde_json::Value> = self
+            .index
+            .lifecycle
+            .tombstones
+            .iter()
+            .filter(|tb| {
+                ContentLabel::parse(&tb.content_label)
+                    .map(|label| clearance.can_see(label))
+                    .unwrap_or(false)
+            })
+            .map(|tb| {
+                serde_json::json!({
+                    "content_label": tb.content_label, "decided_at": tb.decided_at,
+                    "decided_by": tb.decided_by, "lesson_uid": tb.lesson_uid,
+                    "origin_lane": tb.origin_lane, "reason_class": tb.reason_class,
+                    "replacement_pointer": tb.replacement_pointer, "summary": tb.summary,
+                })
+            })
+            .collect();
+        let hot = counts.get("active").copied().unwrap_or(0)
+            + counts.get("promotion_candidate").copied().unwrap_or(0);
+        Ok(serde_json::json!({
+            "counts_by_state": counts,
+            "disputed": disputed,
+            "containment_holds": holds,
+            "hot_count": hot,
+            "hot_cap": self.policy.lifecycle_thresholds.hot_cap,
+            "regret_alerts": crate::lifecycle::detect_regret_alerts(&self.index),
+            "thresholds": self.policy.lifecycle_thresholds.summary(),
+            "tombstones": tombstones,
+        }))
+    }
+
+    /// The directory batch JSON files persist in (carry-over):
+    /// beside the outcome store when configured, else the first
+    /// registered repo root.
+    fn lifecycle_batch_dir(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.config.outcomes_path {
+            if let Some(parent) = p.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        self.index.repos.first().map(|r| r.root.clone())
+    }
+
+    fn tool_lifecycle_batch(&mut self, args: &serde_json::Value) -> ToolResult {
+        use crate::lifecycle::*;
+        let clearance = self.clearance_for(args);
+        let cadence = arg_str(args, "cadence").unwrap_or_else(|| "monthly".to_string());
+        let now = now_epoch();
+        let batch_id = arg_str(args, "batch_id").unwrap_or_else(|| {
+            format!("lc-{}-{}", cadence, iso8601_utc(now).replace([':', '-'], ""))
+        });
+        // Carry-over: items from prior persisted batches whose UID
+        // has had no decision event since that batch was generated.
+        let mut carried: Vec<BatchItem> = Vec::new();
+        let mut persisted = false;
+        if let Some(dir) = self.lifecycle_batch_dir() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                let mut files: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| {
+                                let n = n.to_string_lossy();
+                                n.starts_with("lifecycle-batch-") && n.ends_with(".json")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                files.sort();
+                for f in files {
+                    let Ok(text) = std::fs::read_to_string(&f) else { continue };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    let gen_epoch = v["generated_epoch"].as_i64().unwrap_or(0);
+                    if let Some(items) = v["items"].as_array() {
+                        for item in items {
+                            let Ok(mut bi) =
+                                serde_json::from_value::<BatchItem>(item.clone())
+                            else {
+                                continue;
+                            };
+                            let decided = self.index.lifecycle.events.iter().any(|(_, e)| {
+                                e.lesson_uid == bi.lesson_uid
+                                    && !e.deletion_approval
+                                    && e.reason_code != "genesis"
+                                    && e.decided_epoch() > gen_epoch
+                            });
+                            if !decided {
+                                bi.carried_over = true;
+                                if !carried.iter().any(|c: &BatchItem| c.lesson_uid == bi.lesson_uid) {
+                                    carried.push(bi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Persist this batch for the next batch's carry-over.
+            let report = generate_batch(
+                &self.index,
+                &self.policy.lifecycle_thresholds,
+                now,
+                &batch_id,
+                &cadence,
+                carried,
+            );
+            let path = dir.join(format!("lifecycle-batch-{batch_id}.json"));
+            if std::fs::write(&path, report.to_json().to_string()).is_ok() {
+                persisted = true;
+            }
+            return Ok(batch_response(
+                &self.index,
+                clearance,
+                report,
+                persisted,
+            ));
+        }
+        let report = generate_batch(
+            &self.index,
+            &self.policy.lifecycle_thresholds,
+            now,
+            &batch_id,
+            &cadence,
+            carried,
+        );
+        Ok(batch_response(&self.index, clearance, report, persisted))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn tool_lifecycle_decide(&mut self, args: &serde_json::Value) -> ToolResult {
+        use crate::lifecycle::*;
+        let repo_name = arg_str(args, "repo").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams("missing required argument 'repo'".to_string()))
+        })?;
+        let uid = arg_str(args, "lesson_uid").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'lesson_uid'".to_string(),
+            ))
+        })?;
+        let decided_by = arg_str(args, "decided_by").unwrap_or_default();
+        if decided_by != "pax" && decided_by != "owner" {
+            return Err(String::from(McpRefusal::LifecycleNotGatekeeper(format!(
+                "decided_by '{decided_by}' is not a gate authority (pax or owner)"
+            ))));
+        }
+        let proposed_by =
+            arg_str(args, "proposed_by").unwrap_or_else(|| "signal-engine".to_string());
+        let reason = arg_str(args, "reason_code").unwrap_or_default();
+        if !reason_code_valid(&reason) {
+            return Err(String::from(McpRefusal::InvalidParams(format!(
+                "reason_code '{reason}' not in the controlled vocabulary"
+            ))));
+        }
+        let (idx, repo) = self.lifecycle_lesson(&repo_name, &uid)?;
+        let repo_root = repo.root.clone();
+        let lesson = self.index.lessons[idx].clone();
+        let lc = self
+            .index
+            .lifecycle
+            .by_uid
+            .get(&uid)
+            .cloned()
+            .ok_or_else(|| {
+                String::from(McpRefusal::LifecycleLessonNotFound(uid.clone()))
+            })?;
+        let current = lc.state;
+
+        // Hash binding (§1.1/§6.2): the decision binds to the exact
+        // version proposed. A stale proposal cannot be acted on.
+        let bound_hash = arg_str(args, "content_hash").unwrap_or_default();
+        if bound_hash != lesson.content_hash {
+            return Err(String::from(McpRefusal::LifecycleHashMismatch(format!(
+                "decision binds to {bound_hash}, current content_hash is {} — the proposal is stale; regenerate it",
+                lesson.content_hash
+            ))));
+        }
+
+        let flag = arg_str(args, "flag");
+        let flag_action = arg_str(args, "flag_action");
+        let severity_arg = arg_str(args, "severity")
+            .and_then(|v| Severity::parse(&v));
+        let to_state = arg_str(args, "to_state")
+            .and_then(|v| LifecycleState::parse(&v))
+            .unwrap_or(current);
+        let is_flag_event = flag.is_some() && flag_action.is_some();
+        let is_classify = severity_arg.is_some() && to_state == current && !is_flag_event;
+
+        // Freezes (§1.2/§2.1): disputed freezes transitions; a
+        // containment hold may only be cleared by the Owner, and a
+        // held lesson may only move toward class-(c) deletion.
+        if lc.disputed && !(flag.as_deref() == Some("disputed") && flag_action.as_deref() == Some("clear")) {
+            return Err(String::from(McpRefusal::LifecycleDisputed(format!(
+                "{uid} is disputed; resolve the ledger conflict before any transition"
+            ))));
+        }
+        if lc.containment_hold {
+            let clearing = flag.as_deref() == Some("containment_hold")
+                && flag_action.as_deref() == Some("clear");
+            let containing = to_state == LifecycleState::Deleted
+                && arg_str(args, "deletion_class").as_deref() == Some("policy_containment");
+            if !clearing && !containing {
+                return Err(String::from(McpRefusal::LifecycleDisputed(format!(
+                    "{uid} is under a containment hold; only an Owner hold-clearing or a class-(c) deletion may proceed"
+                ))));
+            }
+            if clearing && decided_by != "owner" {
+                return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                    "only the Owner may clear a containment hold".to_string(),
+                )));
+            }
+        }
+
+        // Proposer != decider for promotion and deletion (§5.2).
+        if (to_state == LifecycleState::Promoted || to_state == LifecycleState::Deleted)
+            && proposed_by == decided_by
+        {
+            return Err(String::from(McpRefusal::LifecycleProposerIsDecider(format!(
+                "{proposed_by} proposed and decided; promotion and deletion require separation"
+            ))));
+        }
+
+        // Evidence must resolve (§5.5 decision recording).
+        let evidence: Vec<String> = args
+            .get("evidence")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !evidence.is_empty() && !self.lifecycle_evidence_ok(repo, &evidence) {
+            return Err(String::from(McpRefusal::EvidenceUnresolved(format!(
+                "lifecycle evidence does not resolve: {evidence:?}"
+            ))));
+        }
+
+        let now = now_epoch();
+        let th = self.policy.lifecycle_thresholds.clone();
+        let signals = compute_signals(&self.index, idx, now);
+        let target: Option<TargetArtefact> = args
+            .get("target_artefact")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        if is_flag_event {
+            // Flag events: no state change; authority checked above
+            // for hold-clearing. Disputed set/clear: pax or owner.
+        } else if is_classify {
+            // Severity lowering of S0/S1 is Owner-only (§3.4).
+            if let (Some(cur), Some(new)) = (lc.severity, severity_arg) {
+                if new > cur && decided_by != "owner" {
+                    return Err(String::from(McpRefusal::LifecycleNotGatekeeper(format!(
+                        "lowering severity {} -> {} requires the Owner",
+                        cur.as_str(),
+                        new.as_str()
+                    ))));
+                }
+            }
+        } else if to_state != current {
+            if !transition_legal(current, to_state) {
+                return Err(String::from(McpRefusal::LifecycleIllegalTransition(format!(
+                    "{} -> {} is not a legal lifecycle transition (§2.2)",
+                    current.as_str(),
+                    to_state.as_str()
+                ))));
+            }
+            match to_state {
+                LifecycleState::PromotionCandidate => {
+                    let conjuncts = promotion_conjuncts(&signals, &th);
+                    for c in &conjuncts[..4] {
+                        if !c.met {
+                            return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                format!("{} unmet: {}", c.id, c.detail),
+                            )));
+                        }
+                    }
+                    if args.get("generality_confirmed").and_then(|v| v.as_bool()) != Some(true) {
+                        return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                            "P-5 unmet: executable generality not confirmed by the decider"
+                                .to_string(),
+                        )));
+                    }
+                    match &target {
+                        None => {
+                            return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                "P-6 unmet: no target artefact class named".to_string(),
+                            )));
+                        }
+                        Some(t) => check_target_kind(t)?,
+                    }
+                    // Promotion churn guard (§7.2): at most one
+                    // promotion per 180 days; re-candidacy after a
+                    // rollback needs new verified families — the
+                    // mechanical conjuncts above already require the
+                    // current snapshot, and the cooldown is checked
+                    // at promotion; candidacy itself is marking only.
+                }
+                LifecycleState::Promoted => {
+                    if current != LifecycleState::PromotionCandidate {
+                        return Err(String::from(McpRefusal::LifecycleIllegalTransition(
+                            "promotion is from promotion_candidate only (§2.2)".to_string(),
+                        )));
+                    }
+                    let t = target.clone().ok_or_else(|| {
+                        String::from(McpRefusal::LifecycleConjunctFailed(
+                            "P-6 unmet: promotion requires a target artefact".to_string(),
+                        ))
+                    })?;
+                    check_target_kind(&t)?;
+                    if t.id.trim().is_empty() || t.version.trim().is_empty() || t.home.trim().is_empty() {
+                        return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                            "target artefact must name id, version, and home (§2.2)".to_string(),
+                        )));
+                    }
+                    if arg_str(args, "rollback").map(|r| r.trim().is_empty()).unwrap_or(true) {
+                        return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                            "promotion requires a named rollback or retirement path (§2.2)"
+                                .to_string(),
+                        )));
+                    }
+                    // Owner required for S0/S1 sources (§5.2).
+                    if matches!(lc.severity, Some(Severity::S0) | Some(Severity::S1))
+                        && decided_by != "owner"
+                    {
+                        return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                            "promoting an S0/S1 lesson requires the Owner".to_string(),
+                        )));
+                    }
+                    // Promotion cooldown (§7.2).
+                    if let Some(last) = lc.last_promotion_epoch {
+                        if (now - last) / 86_400 < th.promotion_cooldown_days {
+                            return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                                "promotion cooldown: last promotion {}d ago (max one per {}d)",
+                                (now - last) / 86_400,
+                                th.promotion_cooldown_days
+                            ))));
+                        }
+                    }
+                    check_promotion_binding(&self.index, &lesson, &t, &decided_by)?;
+                }
+                LifecycleState::RelegatedCold => {
+                    let blocks = relegation_blocks(&self.index, idx, &signals, &th, now);
+                    let grounds = relegation_grounds(&self.index, idx, &signals, &th, now);
+                    let ground_for = |id: &str| grounds.iter().find(|g| g.id == id);
+                    match reason.as_str() {
+                        "superseded" => {
+                            let g = ground_for("R-1").expect("R-1 always evaluated");
+                            if !g.met {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    format!("R-1 unmet: {}", g.detail),
+                                )));
+                            }
+                            if args.get("coverage_attested").and_then(|v| v.as_bool()) != Some(true) {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    "R-1 unmet: claim-by-claim coverage not attested by the decider".to_string(),
+                                )));
+                            }
+                            if matches!(lc.severity, Some(Severity::S0) | Some(Severity::S1))
+                                && decided_by != "owner"
+                            {
+                                return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                                    "R-1 relegation of an S0/S1 lesson requires the Owner".to_string(),
+                                )));
+                            }
+                        }
+                        "negative_evidence" => {
+                            let g = ground_for("R-2").expect("R-2 always evaluated");
+                            if !g.met {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    format!("R-2 unmet: {}", g.detail),
+                                )));
+                            }
+                            // The first remedy is correction (§3.3):
+                            // the note must say why correction is not
+                            // the remedy. Enforced as a non-empty note.
+                            if arg_str(args, "note").map(|n| n.trim().is_empty()).unwrap_or(true) {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    "R-2 requires a note naming why correction or narrowing is not the remedy".to_string(),
+                                )));
+                            }
+                        }
+                        "uncorroborated" => {
+                            let g = ground_for("R-3").expect("R-3 always evaluated");
+                            if !g.met {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    format!("R-3 unmet: {}", g.detail),
+                                )));
+                            }
+                            if lc.severity == Some(Severity::S0) {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    "S0 lessons are structurally protected from R-3 (§3.4)".to_string(),
+                                )));
+                            }
+                        }
+                        "stale_evidence" => {
+                            let g = ground_for("R-4").expect("R-4 always evaluated");
+                            if !g.met {
+                                return Err(String::from(McpRefusal::LifecycleConjunctFailed(
+                                    format!("R-4 unmet: {}", g.detail),
+                                )));
+                            }
+                            // 180 days uncorrected after the first
+                            // R-4 proposal (a same-state event with
+                            // this reason) (§3.3).
+                            let first_proposal = self
+                                .index
+                                .lifecycle
+                                .events
+                                .iter()
+                                .filter(|(_, e)| {
+                                    e.lesson_uid == uid && e.reason_code == "stale_evidence"
+                                })
+                                .map(|(_, e)| e.decided_epoch())
+                                .min();
+                            match first_proposal {
+                                Some(p) if (now - p) / 86_400 >= th.r4_uncorrected_days => {}
+                                _ => {
+                                    return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                                        "R-4 unmet: the defect must stand uncorrected {} days after its first proposal",
+                                        th.r4_uncorrected_days
+                                    ))));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                                "relegation requires a ground reason (superseded | negative_evidence | uncorroborated | stale_evidence), got '{reason}'"
+                            ))));
+                        }
+                    }
+                    // Hard blocks (§3.3) — the S0/S1-owner path
+                    // above already handled its authority; the
+                    // remaining blocks are absolute.
+                    let absolute: Vec<&String> = blocks.iter().collect();
+                    if !absolute.is_empty() {
+                        return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                            "relegation blocked: {}",
+                            absolute
+                                .iter()
+                                .map(|b| b.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))));
+                    }
+                    if lc.severity == Some(Severity::S1) && decided_by != "owner" {
+                        return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                            "S1 relegation requires the Owner (§5.2)".to_string(),
+                        )));
+                    }
+                }
+                LifecycleState::Archived => {
+                    if current == LifecycleState::RelegatedCold {
+                        let dwell = lc
+                            .entered_state_epoch
+                            .map(|e| (now - e) / 86_400)
+                            .unwrap_or(0);
+                        if dwell < th.seal_cold_days {
+                            return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                                "sealing requires {} days in cold (has {dwell})",
+                                th.seal_cold_days
+                            ))));
+                        }
+                    } else if current != LifecycleState::Promoted {
+                        return Err(String::from(McpRefusal::LifecycleIllegalTransition(
+                            "archived is reached from promoted or relegated_cold only (§2.2)"
+                                .to_string(),
+                        )));
+                    }
+                    if matches!(lc.severity, Some(Severity::S0) | Some(Severity::S1))
+                        && current == LifecycleState::RelegatedCold
+                        && decided_by != "owner"
+                    {
+                        return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                            "sealing an S0/S1 lesson requires the Owner".to_string(),
+                        )));
+                    }
+                }
+                LifecycleState::Active => {
+                    // Resurrection, demotion, candidacy expiry, or
+                    // admission from captured: no mechanical ground
+                    // is imposed beyond legality + the ledger
+                    // record; the batch proposes, the decider's
+                    // reason and evidence are the record.
+                    if current == LifecycleState::Captured && reason != "genesis" {
+                        // Admission of captured material runs through
+                        // memory_promote's existing gates (§2.2);
+                        // a lifecycle event alone does not admit.
+                        return Err(String::from(McpRefusal::LifecycleIllegalTransition(
+                            "captured -> active runs through memory_promote admission, not a lifecycle decision (§2.2)".to_string(),
+                        )));
+                    }
+                }
+                LifecycleState::Deleted => {
+                    return self.lifecycle_decide_deletion(
+                        args, &lesson, &lc, &repo_root, &decided_by, &proposed_by, &reason, now,
+                    );
+                }
+                LifecycleState::Captured => {
+                    return Err(String::from(McpRefusal::LifecycleIllegalTransition(
+                        "no transition returns a lesson to captured".to_string(),
+                    )));
+                }
+            }
+        }
+
+        // Deletion approvals are same-state events (§6.2 second
+        // review): recorded here, executed by a later decide.
+        let deletion_approval = args
+            .get("deletion_approval")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if deletion_approval && to_state != LifecycleState::Deleted {
+            if decided_by != "owner" {
+                return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                    "deletion approvals are Owner-only (§5.2)".to_string(),
+                )));
+            }
+            if arg_str(args, "deletion_class").is_none() {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                    "a deletion approval must name its class".to_string(),
+                )));
+            }
+        }
+
+        let event = LifecycleEvent {
+            event_id: format!(
+                "lc-{}-{}-{}",
+                now,
+                self.index.lifecycle.events.len() + 1,
+                &lesson.content_hash[..8]
+            ),
+            lesson_uid: uid.clone(),
+            content_hash: lesson.content_hash.clone(),
+            from_state: Some(current.as_str().to_string()),
+            to_state: to_state.as_str().to_string(),
+            reason_code: reason.clone(),
+            signal_snapshot: signals.to_json(),
+            evidence: evidence.clone(),
+            successor_uid: arg_str(args, "successor_uid")
+                .or_else(|| lc.successor_uid.clone()),
+            target_artefact: target.clone(),
+            severity: severity_arg.map(|sv| sv.as_str().to_string()),
+            origin_lane: lesson.label.origin_lane.as_str().to_string(),
+            content_label: lesson.label.content_label.as_str().to_string(),
+            proposed_by: proposed_by.clone(),
+            decided_by: decided_by.clone(),
+            decided_at: iso8601_utc(now),
+            note: arg_str(args, "note").unwrap_or_default(),
+            flag: flag.clone(),
+            flag_action: flag_action.clone(),
+            deletion_class: if deletion_approval {
+                arg_str(args, "deletion_class")
+            } else {
+                None
+            },
+            deletion_approval,
+            batch_id: arg_str(args, "batch_id"),
+            tombstone: None,
+        };
+        append_ledger_event(&repo_root, &event)
+            .map_err(|e| String::from(McpRefusal::WriteFailed(e)))?;
+        self.rebuild().map_err(|e| e.to_string())?;
+        let new_state = self
+            .index
+            .lifecycle
+            .by_uid
+            .get(&uid)
+            .map(|c| c.state.as_str())
+            .unwrap_or("unknown");
+        Ok(serde_json::json!({
+            "event_id": event.event_id,
+            "from_state": current.as_str(),
+            "lesson_uid": uid,
+            "state": new_state,
+            "to_state": to_state.as_str(),
+        }))
+    }
+
+    /// The deletion arm of `lifecycle_decide`. In B-4 this
+    /// validates the Owner/class gates and refuses execution:
+    /// tombstone-first execution lands with the B-6 machinery.
+    /// Quarterly approvals are recorded through the same-state
+    /// `deletion_approval` path in the caller.
+    fn lifecycle_decide_deletion(
+        &mut self,
+        args: &serde_json::Value,
+        _lesson: &LessonEntry,
+        _lc: &crate::lifecycle::LessonLifecycle,
+        _repo_root: &Path,
+        decided_by: &str,
+        _proposed_by: &str,
+        _reason: &str,
+        _now: i64,
+    ) -> ToolResult {
+        if decided_by != "owner" {
+            return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                "deletion is Owner-only in v1 (§5.2)".to_string(),
+            )));
+        }
+        if arg_str(args, "deletion_class").is_none() {
+            return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                "a deletion must name its §6.3 class".to_string(),
+            )));
+        }
+        Err(String::from(McpRefusal::LifecycleDeletionRefused(
+            "deletion execution lands with the B-6 tombstone machinery; approvals may be recorded now via deletion_approval".to_string(),
+        )))
+    }
+
     fn tool_outcome_record(&mut self, args: &serde_json::Value) -> ToolResult {
         let path = self.config.outcomes_path.clone().ok_or_else(|| {
             String::from(McpRefusal::OutcomesNotConfigured(
@@ -2434,7 +3309,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 17);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -2459,6 +3334,9 @@ mod tests {
             "roadmap_rollup",
             "outcome_record",
             "outcome_list",
+            "lifecycle_state",
+            "lifecycle_batch",
+            "lifecycle_decide",
         ] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
@@ -4233,4 +5111,328 @@ evidence: cap control fixture
         assert!(result_text(&resp).contains("registrar_not_gatekeeper"));
         let _ = fs::remove_dir_all(&fx.base);
     }
+    // --- B-4: batch generation + the decide gate -------------------------
+
+    fn lc_lesson_key(srv: &McpServer) -> (String, String) {
+        let l = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.task.as_deref() == Some("R-501"))
+            .unwrap();
+        (l.uid.clone(), l.content_hash.clone())
+    }
+
+    fn err_text(v: &serde_json::Value) -> String {
+        v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn lifecycle_batch_shape_cap_and_carryover() {
+        let fx = signals_fixture();
+        let mut srv = server(&fx);
+        let out = call(
+            &mut srv,
+            "lifecycle_batch",
+            serde_json::json!({"batch_id": "lc-t1", "cadence": "monthly"}),
+        );
+        let batch = &out["result"]["structuredContent"]["batch"];
+        assert_eq!(batch["batch_id"], "lc-t1");
+        let items = batch["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["proposed_state"], "promotion_candidate");
+        assert!(out["result"]["structuredContent"]["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("# Lifecycle decision batch lc-t1"));
+        // Second batch: the undecided item carries over.
+        let out2 = call(
+            &mut srv,
+            "lifecycle_batch",
+            serde_json::json!({"batch_id": "lc-t2", "cadence": "monthly"}),
+        );
+        let items2 = out2["result"]["structuredContent"]["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            items2.iter().any(|i| i["carried_over"] == true),
+            "undecided items carry over: {items2:?}"
+        );
+        // Cap: 30 unmarked lessons -> 25 items, 5 overflow.
+        let base = tmp_root("batchcap");
+        let repo = base.join("repo_cap");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        for i in 0..30 {
+            fs::write(
+                mem.join("archive")
+                    .join(format!("170000{:04}-worker-attempt-fix-r-9{:02}.md", 1000 + i, i)),
+                "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\ncap fixture body.\n",
+            )
+            .unwrap();
+        }
+        let fx2 = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo,
+            repo_b: base.join("repo_none"),
+        };
+        fs::create_dir_all(&fx2.repo_b).unwrap();
+        let mut srv2 = server(&fx2);
+        let out3 = call(
+            &mut srv2,
+            "lifecycle_batch",
+            serde_json::json!({"batch_id": "lc-cap", "cadence": "monthly"}),
+        );
+        let b3 = &out3["result"]["structuredContent"]["batch"];
+        assert_eq!(b3["items"].as_array().unwrap().len(), 25, "cap 25: {b3}");
+        assert_eq!(b3["overflow"], 5);
+        let _ = fs::remove_dir_all(&fx.base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_decide_positive_path() {
+        let fx = signals_fixture();
+        let mut srv = server(&fx);
+        let (uid, hash) = lc_lesson_key(&srv);
+        let target = serde_json::json!({"kind": "skill", "id": "local-signal", "version": "0.1.0", "home": "repo_s"});
+        // Classify severity (same-state event).
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "owner_directed", "severity": "S2"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        // Candidacy: P-1..P-4 mechanical + P-5 confirmed + P-6 named.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "generality_confirmed": true, "target_artefact": target}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert_eq!(out["result"]["structuredContent"]["state"], "promotion_candidate");
+        // Promotion with a named rollback path.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": target, "rollback": "retire the skill; the lesson returns to active"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let st = call(
+            &mut srv,
+            "lifecycle_state",
+            serde_json::json!({"uid": uid, "clearance": "all"}),
+        );
+        assert_eq!(st["result"]["structuredContent"]["state"], "promoted");
+        assert_eq!(st["result"]["structuredContent"]["severity"], "S2");
+        // Archive from promoted.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_retired", "to_state": "archived"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert_eq!(out["result"]["structuredContent"]["state"], "archived");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lifecycle_decide_refusals() {
+        let fx = signals_fixture();
+        let mut srv = server(&fx);
+        let (uid, hash) = lc_lesson_key(&srv);
+        let target = serde_json::json!({"kind": "skill", "id": "local-signal", "version": "0.1.0", "home": "repo_s"});
+        // Hash mismatch: a stale proposal cannot be acted on.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "generality_confirmed": true, "target_artefact": target}),
+        );
+        assert!(err_text(&out).contains("lifecycle_hash_mismatch"), "{out}");
+        // P-5 unmet: generality not confirmed.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "target_artefact": target}),
+        );
+        assert!(err_text(&out).contains("lifecycle_conjunct_failed"), "{out}");
+        assert!(err_text(&out).contains("P-5"), "{out}");
+        // Prose target refused mechanically.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "generality_confirmed": true,
+                "target_artefact": {"kind": "wiki", "id": "notes", "version": "1", "home": "repo_s"}}),
+        );
+        assert!(err_text(&out).contains("lifecycle_prose_target_refused"), "{out}");
+        // Illegal transition: active -> archived directly.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_retired", "to_state": "archived"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_illegal_transition"), "{out}");
+        // Proposer == decider on promotion.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "generality_confirmed": true, "target_artefact": target}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax", "proposed_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": target, "rollback": "retire it"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_proposer_is_decider"), "{out}");
+        // Severity lowering is Owner-only.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "owner_directed", "severity": "S0"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "owner_directed", "severity": "S2"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_not_gatekeeper"), "{out}");
+        // Deletion execution is refused in B-4 (machinery lands B-6).
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained", "to_state": "deleted",
+                "deletion_class": "duplicate_contained"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_deletion_refused"), "{out}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lifecycle_relegation_via_tool_r3() {
+        // R-3's reachable shape: an orphan lessons.md lesson — no
+        // task, no signatures (degree 0, not sole coverage) —
+        // dormant and uncorroborated for over a year. Classification
+        // is pre-seeded in the ledger at an old date (a fresh
+        // classification event would itself be a review touch and
+        // reset the quiet period — the batch flow classifies in an
+        // earlier batch than it relegates).
+        let base = tmp_root("relegate");
+        let repo = base.join("repo_r");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(
+            mem.join("lessons.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\nsubject: old orphaned note\n---\n# Lessons\n\nan old orphaned note with no structural linkage.\n",
+        )
+        .unwrap();
+        let uid = "repo_r:.ai/memory/lessons.md#old-orphaned-note";
+        let mut ledger = lc_event("lc-r", uid, None, "active", "genesis", "2024-06-01T00:00:00Z");
+        ledger.push('\n');
+        let mut classify = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-r2".to_string(),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: Some("active".to_string()),
+            to_state: "active".to_string(),
+            reason_code: "owner_directed".to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: Some("S2".to_string()),
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "pax".to_string(),
+            decided_at: "2024-07-01T00:00:00Z".to_string(),
+            note: String::new(),
+            flag: None,
+            flag_action: None,
+            deletion_class: None,
+            deletion_approval: false,
+            batch_id: None,
+            tombstone: None,
+        };
+        classify.event_id = "lc-r2".to_string();
+        ledger.push_str(&serde_json::to_string(&classify).unwrap());
+        ledger.push('\n');
+        fs::write(mem.join("lifecycle.jsonl"), ledger).unwrap();
+        // An unclassified orphan in the second repo: hard-blocked.
+        let repo_b = base.join("repo_none");
+        let mem_b = repo_b.join(".ai").join("memory");
+        fs::create_dir_all(mem_b.join("archive")).unwrap();
+        fs::write(
+            mem_b.join("lessons.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\nsubject: second orphaned note\n---\n# Lessons\n\na second orphaned note.\n",
+        )
+        .unwrap();
+        let uid_b = "repo_none:.ai/memory/lessons.md#second-orphaned-note";
+        fs::write(
+            mem_b.join("lifecycle.jsonl"),
+            lc_event("lc-rb", uid_b, None, "active", "genesis", "2024-06-01T00:00:00Z") + "\n",
+        )
+        .unwrap();
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo,
+            repo_b,
+        };
+        let mut srv = server(&fx);
+        let hash_of = |srv: &McpServer, u: &str| {
+            srv.index
+                .lessons
+                .iter()
+                .find(|l| l.uid == u)
+                .unwrap()
+                .content_hash
+                .clone()
+        };
+        let hash_b = hash_of(&srv, uid_b);
+        let hash_a = hash_of(&srv, uid);
+        // Unclassified: the hard block fires.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_none", "lesson_uid": uid_b, "decided_by": "pax",
+                "content_hash": hash_b, "reason_code": "uncorroborated", "to_state": "relegated_cold"}),
+        );
+        assert!(err_text(&out).contains("severity unclassified"), "{out}");
+        // Classified and long-quiet: relegates.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash_a, "reason_code": "uncorroborated", "to_state": "relegated_cold"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert_eq!(out["result"]["structuredContent"]["state"], "relegated_cold");
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

@@ -1678,7 +1678,7 @@ pub fn evidence_resolves(index: &FleetIndex, lesson_idx: usize) -> bool {
 }
 
 /// One conjunct's verdict in an eligibility evaluation.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conjunct {
     /// Rule ID (`P-1`…`P-6`, `R-1`…).
     pub id: String,
@@ -1970,4 +1970,632 @@ pub fn relegation_blocks(
         }
     }
     blocks
+}
+
+// ---------------------------------------------------------------------------
+// Containment (SPEC §6.3(a)) — shared by the batch pre-check and
+// the deletion gate
+// ---------------------------------------------------------------------------
+
+/// The verdict of a class-(a) containment check between a lesson
+/// proposed for deletion and the retained item.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ContainmentVerdict {
+    /// The deleted lesson's normalised text survives verbatim in
+    /// the retained item (equal, or a strict subset with no
+    /// additional operative claim — the subset test is textual,
+    /// and the claim-level mapping is the proposer's evidence).
+    Contained,
+    /// Similar but not contained: a merge/supersession matter
+    /// under R-1/R-5, never a class-(a) deletion (§6.3).
+    NearDuplicate {
+        /// Token Jaccard overlap of the two normalised texts.
+        overlap: f64,
+    },
+    /// Neither contained nor similar: containment not demonstrated.
+    NotContained,
+}
+
+/// Compare two lesson texts for §6.3(a) containment.
+pub fn containment_check(deleted_text: &str, retained_text: &str) -> ContainmentVerdict {
+    let d = normalise_text(deleted_text);
+    let r = normalise_text(retained_text);
+    let d_trim = d.trim();
+    if !d_trim.is_empty() && r.trim() == d_trim || r.contains(d_trim) && !d_trim.is_empty() {
+        return ContainmentVerdict::Contained;
+    }
+    let dtoks: BTreeSet<String> = d
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let rtoks: BTreeSet<String> = r
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let inter = dtoks.intersection(&rtoks).count() as f64;
+    let union = dtoks.union(&rtoks).count() as f64;
+    let overlap = if union > 0.0 { inter / union } else { 0.0 };
+    if overlap >= 0.5 {
+        ContainmentVerdict::NearDuplicate { overlap }
+    } else {
+        ContainmentVerdict::NotContained
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proposal batch (SPEC §5.5)
+// ---------------------------------------------------------------------------
+
+/// One decision item in a proposal batch (the §5.5 shape).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchItem {
+    /// Lesson UID.
+    pub lesson_uid: String,
+    /// State at batch generation.
+    pub current_state: String,
+    /// Proposed state (`deleted` items are quarterly review items).
+    pub proposed_state: String,
+    /// Severity name, when classified.
+    pub severity: Option<String>,
+    /// Birth lane snapshot.
+    pub origin_lane: String,
+    /// Birth label snapshot.
+    pub content_label: String,
+    /// Content hash the proposal binds to (§1.1 staleness rule).
+    pub content_hash: String,
+    /// Grounds with their measured values.
+    pub ground: Vec<Conjunct>,
+    /// Resolvable evidence references.
+    pub evidence: Vec<String>,
+    /// Successor UID or target description, when applicable.
+    pub successor_or_target: Option<String>,
+    /// One line: the risk if decided wrongly.
+    pub risk: String,
+    /// approve / reject / defer, with reason.
+    pub recommendation: String,
+    /// True when this item was carried over undecided (§5.5).
+    #[serde(default)]
+    pub carried_over: bool,
+}
+
+impl BatchItem {
+    /// Attach nothing — signals ride in the ledger event at
+    /// decision time, not in the batch item (kept as a no-op seam
+    /// so item construction stays uniform).
+    fn with_signals(self, _signals: &LessonSignals) -> BatchItem {
+        self
+    }
+}
+
+/// A generated proposal batch: header + capped decision items.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BatchReport {
+    /// Batch ID.
+    pub batch_id: String,
+    /// `monthly` or `quarterly`.
+    pub cadence: String,
+    /// Generation time, ISO 8601 UTC.
+    pub generated_at: String,
+    /// Generation epoch (carry-over comparisons).
+    pub generated_epoch: i64,
+    /// Threshold-set summary line.
+    pub threshold_summary: String,
+    /// Corpus counts by state (over the generating caller's
+    /// visible set when filtered — see the server tool).
+    pub counts_by_state: BTreeMap<String, usize>,
+    /// Hot corpus size (active + promotion_candidate).
+    pub hot_count: usize,
+    /// Hot cap (proposal trigger).
+    pub hot_cap: usize,
+    /// Governor / health warnings for the header (§7).
+    pub warnings: Vec<String>,
+    /// Active `disputed` / `containment_hold` flags, by UID.
+    pub flags: Vec<String>,
+    /// Lessons with no lifecycle event yet (genesis queue).
+    pub unmarked_lessons: Vec<String>,
+    /// Decision items (≤ batch_cap).
+    pub items: Vec<BatchItem>,
+    /// Items that did not fit the cap (they roll to the next batch).
+    pub overflow: usize,
+    /// Items carried over undecided from prior batches.
+    pub carried_over: usize,
+    /// Grounds met but hard-blocked (§3.3): (uid, blocks). Not
+    /// decision items — named so the block is visible, not silent.
+    pub blocked: Vec<(String, Vec<String>)>,
+}
+
+impl BatchReport {
+    /// The Markdown decision file (§5.5 exact item shape).
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# Lifecycle decision batch {} ({})\n\n",
+            self.batch_id, self.cadence
+        ));
+        out.push_str(&format!("- generated: {}\n", self.generated_at));
+        out.push_str(&format!("- {}\n", self.threshold_summary));
+        let counts: Vec<String> = self
+            .counts_by_state
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect();
+        out.push_str(&format!(
+            "- corpus: hot {} / cap {}; by state: {}\n",
+            self.hot_count,
+            self.hot_cap,
+            counts.join(", ")
+        ));
+        out.push_str(&format!(
+            "- carried over undecided: {}\n",
+            self.carried_over
+        ));
+        if !self.flags.is_empty() {
+            out.push_str(&format!("- flags: {}\n", self.flags.join("; ")));
+        }
+        for w in &self.warnings {
+            out.push_str(&format!("- warning: {w}\n"));
+        }
+        if self.overflow > 0 {
+            out.push_str(&format!(
+                "- overflow: {} items roll to the next batch\n",
+                self.overflow
+            ));
+        }
+        out.push('\n');
+        for item in &self.items {
+            out.push_str(&format!(
+                "[ ] {}  {} → {}\n",
+                item.lesson_uid, item.current_state, item.proposed_state
+            ));
+            out.push_str(&format!(
+                "    content_hash: {}   severity: {}   label: {}/{}\n",
+                item.content_hash,
+                item.severity.as_deref().unwrap_or("unclassified"),
+                item.origin_lane,
+                item.content_label
+            ));
+            let grounds: Vec<String> = item
+                .ground
+                .iter()
+                .map(|g| format!("{}: {}", g.id, g.detail))
+                .collect();
+            out.push_str(&format!("    Ground: {}\n", grounds.join("; ")));
+            out.push_str(&format!(
+                "    Evidence: {}\n",
+                if item.evidence.is_empty() {
+                    "none recorded".to_string()
+                } else {
+                    item.evidence.join(", ")
+                }
+            ));
+            out.push_str(&format!(
+                "    Successor or target: {}\n",
+                item.successor_or_target.as_deref().unwrap_or("none")
+            ));
+            out.push_str(&format!("    Risk if decided wrongly: {}\n", item.risk));
+            out.push_str(&format!("    Recommendation: {}\n\n", item.recommendation));
+        }
+        if !self.blocked.is_empty() {
+            out.push_str("## Blocked (grounds met, hard block applies — not decision items)\n\n");
+            for (uid, blocks) in &self.blocked {
+                out.push_str(&format!("- {uid}: {}\n", blocks.join("; ")));
+            }
+        }
+        out
+    }
+
+    /// The structured form (the tool output; also the persisted
+    /// batch file the next batch reads for carry-over).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+fn severity_rank(sev: Option<Severity>) -> u8 {
+    match sev {
+        Some(Severity::S0) => 0,
+        Some(Severity::S1) => 1,
+        Some(Severity::S2) => 2,
+        None => 3,
+    }
+}
+
+/// Generate a proposal batch (§5.5). Pure over the index: the
+/// same files at the same `now` give the same batch. The system
+/// proposes; nothing here performs a transition.
+pub fn generate_batch(
+    index: &FleetIndex,
+    th: &ThresholdSet,
+    now_epoch: i64,
+    batch_id: &str,
+    cadence: &str,
+    carried_over: Vec<BatchItem>,
+) -> BatchReport {
+    let mut counts_by_state: BTreeMap<String, usize> = BTreeMap::new();
+    let mut flags: Vec<String> = Vec::new();
+    let mut unmarked: Vec<String> = Vec::new();
+    let mut items: Vec<BatchItem> = Vec::new();
+    let mut blocked: Vec<(String, Vec<String>)> = Vec::new();
+    let quarterly = cadence == "quarterly";
+
+    let mk_item = |lesson: &crate::server::LessonEntry,
+                   lc: &LessonLifecycle,
+                   proposed: &str,
+                   ground: Vec<Conjunct>,
+                   successor_or_target: Option<String>,
+                   risk: &str,
+                   recommendation: &str,
+                   signals: &LessonSignals|
+     -> BatchItem {
+        BatchItem {
+            lesson_uid: lesson.uid.clone(),
+            current_state: lc.state.as_str().to_string(),
+            proposed_state: proposed.to_string(),
+            severity: lc.severity.map(|s| s.as_str().to_string()),
+            origin_lane: lesson.label.origin_lane.as_str().to_string(),
+            content_label: lesson.label.content_label.as_str().to_string(),
+            content_hash: lesson.content_hash.clone(),
+            ground,
+            evidence: vec![lesson.source.clone()],
+            successor_or_target,
+            risk: risk.to_string(),
+            recommendation: recommendation.to_string(),
+            carried_over: false,
+        }
+        .with_signals(signals)
+    };
+
+    for (idx, lesson) in index.lessons.iter().enumerate() {
+        let lc = match index.lifecycle.by_uid.get(&lesson.uid) {
+            Some(l) => l,
+            None => continue,
+        };
+        *counts_by_state.entry(lc.state.as_str().to_string()).or_default() += 1;
+        if lc.disputed {
+            flags.push(format!("{}: disputed", lesson.uid));
+        }
+        if lc.containment_hold {
+            flags.push(format!("{}: containment_hold", lesson.uid));
+        }
+        if lc.state == LifecycleState::Deleted {
+            continue;
+        }
+        let signals = compute_signals(index, idx, now_epoch);
+        let has_events = index
+            .lifecycle
+            .events
+            .iter()
+            .any(|(_, e)| e.lesson_uid == lesson.uid);
+        if !has_events {
+            unmarked.push(lesson.uid.clone());
+            items.push(mk_item(
+                lesson,
+                lc,
+                lc.state.as_str(),
+                vec![Conjunct {
+                    id: "genesis".to_string(),
+                    met: true,
+                    detail: "first lifecycle observation: starts the provable active clock and the severity-review queue".to_string(),
+                }],
+                None,
+                "marking is visibility-neutral; the risk is leaving the lesson unmarked and unmeasurable",
+                "approve — record the genesis marking and classify severity",
+                &signals,
+            ));
+            continue;
+        }
+        match lc.state {
+            LifecycleState::Active => {
+                if promotion_mechanically_eligible(&signals, th) {
+                    items.push(mk_item(
+                        lesson,
+                        lc,
+                        "promotion_candidate",
+                        promotion_conjuncts(&signals, th)[..4].to_vec(),
+                        None,
+                        "codifying a one-off or a local habit as estate machinery",
+                        "approve candidacy if the decider can also confirm P-5 generality and name a P-6 target",
+                        &signals,
+                    ));
+                }
+                let grounds: Vec<Conjunct> = relegation_grounds(index, idx, &signals, th, now_epoch)
+                    .into_iter()
+                    .filter(|g| g.met)
+                    .collect();
+                if !grounds.is_empty() {
+                    let blocks = relegation_blocks(index, idx, &signals, th, now_epoch);
+                    if blocks.is_empty() {
+                        items.push(mk_item(
+                            lesson,
+                            lc,
+                            "relegated_cold",
+                            grounds,
+                            lc.successor_uid.clone(),
+                            "cold-filing the only guard for a rare failure",
+                            "approve if the ground's evidence reads correctly; R-1 also needs the coverage attestation",
+                            &signals,
+                        ));
+                    } else {
+                        blocked.push((lesson.uid.clone(), blocks));
+                    }
+                }
+            }
+            LifecycleState::PromotionCandidate => {
+                let expired = lc
+                    .candidate_since_epoch
+                    .map(|s| (now_epoch - s) / 86_400 >= th.candidacy_expiry_days)
+                    .unwrap_or(false);
+                if expired {
+                    items.push(mk_item(
+                        lesson,
+                        lc,
+                        "active",
+                        vec![Conjunct {
+                            id: "expiry".to_string(),
+                            met: true,
+                            detail: format!(
+                                "candidacy undecided for over {} days (§2.2)",
+                                th.candidacy_expiry_days
+                            ),
+                        }],
+                        None,
+                        "expiry is not a judgement that the lesson lacks value",
+                        "approve — return to active; candidacy can re-fire on new evidence",
+                        &signals,
+                    ));
+                } else if promotion_mechanically_eligible(&signals, th) {
+                    items.push(mk_item(
+                        lesson,
+                        lc,
+                        "promoted",
+                        promotion_conjuncts(&signals, th)[..4].to_vec(),
+                        None,
+                        "the artefact may not embody the lesson; rollback path required at decision",
+                        "approve only with a live artefact, its gate passed, and a named rollback (§2.2)",
+                        &signals,
+                    ));
+                }
+            }
+            LifecycleState::RelegatedCold | LifecycleState::Archived => {
+                let entered = lc.entered_state_epoch.unwrap_or(now_epoch);
+                let corroborated_since = signals
+                    .last_corroborated_epoch
+                    .map(|e| e > entered)
+                    .unwrap_or(false);
+                if corroborated_since {
+                    items.push(mk_item(
+                        lesson,
+                        lc,
+                        "active",
+                        vec![Conjunct {
+                            id: "resurrect".to_string(),
+                            met: true,
+                            detail: "new corroboration since the lesson left the hot corpus (§5.3)".to_string(),
+                        }],
+                        None,
+                        "resurrecting on noise re-heats a settled corpus",
+                        "approve — the resurrecting evidence is the ground; expedited for signature recurrence",
+                        &signals,
+                    ));
+                }
+                if lc.state == LifecycleState::RelegatedCold {
+                    let dwell_days = (now_epoch - entered) / 86_400;
+                    if dwell_days >= th.seal_cold_days && !corroborated_since {
+                        items.push(mk_item(
+                            lesson,
+                            lc,
+                            "archived",
+                            vec![Conjunct {
+                                id: "seal".to_string(),
+                                met: true,
+                                detail: format!("{dwell_days} days in cold with no recurrence, citation, or contradiction (§5.4)"),
+                            }],
+                            None,
+                            "sealing is a retention decision, not a value verdict",
+                            "approve if closure reads correctly",
+                            &signals,
+                        ));
+                    }
+                }
+                if quarterly {
+                    let dwell_days = (now_epoch - entered) / 86_400;
+                    if dwell_days >= th.deletion_dwell_days {
+                        items.push(mk_item(
+                            lesson,
+                            lc,
+                            "deleted",
+                            deletion_review_ground(index, idx, &signals),
+                            lc.successor_uid.clone(),
+                            "deletion is terminal; only the three §6 classes qualify, Owner-only, two quarterly approvals",
+                            "review the class evidence; a first approval starts the second-review clock, it does not delete",
+                            &signals,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Carried-over items lead (they were decided-once-deferred;
+    // §5.5: a proposal may not silently disappear).
+    let carried_n = carried_over.len();
+    let mut all_items: Vec<BatchItem> = carried_over;
+    all_items.extend(items);
+    all_items.sort_by(|a, b| {
+        let ra = severity_rank(a.severity.as_deref().and_then(Severity::parse));
+        let rb = severity_rank(b.severity.as_deref().and_then(Severity::parse));
+        (a.carried_over == false, ra, a.lesson_uid.clone())
+            .cmp(&(b.carried_over == false, rb, b.lesson_uid.clone()))
+    });
+    let overflow = all_items.len().saturating_sub(th.batch_cap);
+    all_items.truncate(th.batch_cap);
+
+    let hot_count = counts_by_state
+        .get("active")
+        .copied()
+        .unwrap_or(0)
+        + counts_by_state
+            .get("promotion_candidate")
+            .copied()
+            .unwrap_or(0);
+    let mut warnings = Vec::new();
+    if hot_count > th.hot_cap {
+        warnings.push(format!(
+            "hot corpus {hot_count} exceeds cap {}: this batch must carry relegation proposals if eligible items exist (§7.1)",
+            th.hot_cap
+        ));
+    }
+    for repo in &index.repos {
+        let n = index
+            .lessons
+            .iter()
+            .filter(|l| {
+                l.repo == repo.name
+                    && index
+                        .lifecycle
+                        .by_uid
+                        .get(&l.uid)
+                        .map(|c| {
+                            matches!(
+                                c.state,
+                                LifecycleState::Active | LifecycleState::PromotionCandidate
+                            )
+                        })
+                        .unwrap_or(false)
+            })
+            .count();
+        if n > th.repo_hot_soft_alert {
+            warnings.push(format!(
+                "repo {} holds {n} hot lessons (soft alert {})",
+                repo.name, th.repo_hot_soft_alert
+            ));
+        }
+    }
+    let captured = counts_by_state.get("captured").copied().unwrap_or(0);
+    if captured > th.captured_backlog_alert {
+        warnings.push(format!(
+            "captured backlog {captured} exceeds alert {}: admission pressure is solved by deciding, not auto-promoting (§7.1)",
+            th.captured_backlog_alert
+        ));
+    }
+
+    BatchReport {
+        batch_id: batch_id.to_string(),
+        cadence: cadence.to_string(),
+        generated_at: crate::roadmap::iso8601_utc(now_epoch),
+        generated_epoch: now_epoch,
+        threshold_summary: th.summary(),
+        counts_by_state,
+        hot_count,
+        hot_cap: th.hot_cap,
+        warnings,
+        flags,
+        unmarked_lessons: unmarked,
+        items: all_items,
+        overflow,
+        carried_over: carried_n,
+        blocked,
+    }
+}
+
+/// The ground text for a quarterly deletion-review item: dwell
+/// plus whatever class evidence is mechanically checkable now
+/// (class (a) containment candidates among retained lessons).
+pub fn deletion_review_ground(
+    index: &FleetIndex,
+    lesson_idx: usize,
+    _signals: &LessonSignals,
+) -> Vec<Conjunct> {
+    let lesson = &index.lessons[lesson_idx];
+    let mut out = vec![Conjunct {
+        id: "dwell".to_string(),
+        met: true,
+        detail: "cold/archive dwell meets the §6.2 minimum".to_string(),
+    }];
+    let mut contained_by: Option<String> = None;
+    for (i, other) in index.lessons.iter().enumerate() {
+        if i == lesson_idx {
+            continue;
+        }
+        if let ContainmentVerdict::Contained = containment_check(&lesson.text, &other.text) {
+            contained_by = Some(other.uid.clone());
+            break;
+        }
+    }
+    match contained_by {
+        Some(uid) => out.push(Conjunct {
+            id: "class-a".to_string(),
+            met: true,
+            detail: format!("text is contained in retained lesson {uid} (§6.3a candidate)"),
+        }),
+        None => out.push(Conjunct {
+            id: "class".to_string(),
+            met: false,
+            detail: "no class evidence mechanically established; classes (b)/(c) need named evidence".to_string(),
+        }),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deletion-regret detection (SPEC §6.6)
+// ---------------------------------------------------------------------------
+
+/// Detect §6.6 deletion-regret recurrences: a failure signature
+/// on a tombstone's watch list recurring in fail events after the
+/// deletion. Watch entries are raw signatures, or `sha256:<hex>`
+/// for keyed (class-(c)) tombstones whose watch list is itself
+/// minimised. A recurrence is `reviewed` when an Owner review
+/// event (reason `signature_recurrence`, naming the tombstone)
+/// exists in the tombstone's repo ledger at or after it.
+pub fn detect_regret_alerts(index: &FleetIndex) -> Vec<RegretAlert> {
+    let mut out: Vec<RegretAlert> = Vec::new();
+    for (i, tb) in index.lifecycle.tombstones.iter().enumerate() {
+        let repo_of_tb = match index.lifecycle.tombstone_repos.get(i) {
+            Some(r) => r,
+            None => continue,
+        };
+        let deleted_epoch = crate::roadmap::parse_iso8601_utc(&tb.decided_at).unwrap_or(0);
+        for watch in &tb.signature_watch {
+            for f in &index.attempt_fails {
+                let hit = if let Some(h) = watch.strip_prefix("sha256:") {
+                    sha256_hex(f.signature.as_bytes()) == h
+                } else {
+                    &f.signature == watch
+                };
+                if hit && f.ts_epoch > deleted_epoch {
+                    let reviewed = index.lifecycle.events.iter().any(|(repo, e)| {
+                        repo == repo_of_tb
+                            && e.reason_code == "signature_recurrence"
+                            && e.lesson_uid == tb.lesson_uid
+                            && e.decided_epoch() >= f.ts_epoch
+                    });
+                    let alert = RegretAlert {
+                        tombstone_uid: tb.lesson_uid.clone(),
+                        signature: f.signature.clone(),
+                        repo: f.repo.clone(),
+                        task: f.task.clone(),
+                        recurrence_epoch: f.ts_epoch,
+                        reviewed,
+                    };
+                    if !out.contains(&alert) {
+                        out.push(alert);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.tombstone_uid.clone(), a.signature.clone(), a.recurrence_epoch)
+            .cmp(&(b.tombstone_uid.clone(), b.signature.clone(), b.recurrence_epoch))
+    });
+    out
+}
+
+/// True when any unreviewed regret alert exists — classes (a)
+/// and (b) deletions pause fleet-wide until the Owner reviews
+/// (§6.6). Class (c) is unaffected.
+pub fn deletions_paused(index: &FleetIndex) -> bool {
+    detect_regret_alerts(index).iter().any(|a| !a.reviewed)
 }

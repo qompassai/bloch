@@ -1197,6 +1197,32 @@ fn check_promotion_binding(
     let home_repo = index.repos.iter().find(|r| {
         target.home == r.name || target.home.starts_with(&format!("{}/", r.name))
     });
+    // Back-reference (§4.4): when the target home resolves to a
+    // file inside a registered repo, the artefact itself must
+    // name its origin lesson UID — a promotion whose artefact
+    // does not point back is not verifiable and does not land.
+    if let Some(repo) = home_repo {
+        if let Some(rel) = target.home.strip_prefix(&format!("{}/", repo.name)) {
+            if !rel.is_empty() {
+                let path = repo.root.join(rel);
+                if !path.exists() {
+                    return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                        "P-6 unmet: target home {} does not resolve in repo {}",
+                        target.home, repo.name
+                    ))));
+                }
+                if path.is_file() {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    if !text.contains(&lesson.uid) {
+                        return Err(String::from(McpRefusal::LifecycleConjunctFailed(format!(
+                            "artefact back-reference missing: {} does not name its origin lesson {} (§4.4)",
+                            target.home, lesson.uid
+                        ))));
+                    }
+                }
+            }
+        }
+    }
     if let Some(repo) = home_repo {
         if lesson.label.content_label == ContentLabel::Nsfw && repo.lane == Lane::General {
             return Err(String::from(McpRefusal::LaneWallRefusal(format!(
@@ -5433,6 +5459,224 @@ evidence: cap control fixture
         assert_eq!(out["result"]["isError"], false, "{out}");
         assert_eq!(out["result"]["structuredContent"]["state"], "relegated_cold");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // --- B-5: promotion binding ------------------------------------------
+
+    /// Seed a lesson directly into promotion_candidate via its
+    /// repo ledger (genesis + classify + candidacy), so promotion
+    /// binding is tested without re-walking the candidacy gate.
+    fn seed_candidate(
+        mem: &Path,
+        uid: &str,
+        severity: &str,
+        decided_at: &str,
+    ) {
+        let mut out = lc_event("lc-seed-g", uid, None, "active", "genesis", decided_at);
+        out.push('\n');
+        let classify = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-seed-c".to_string(),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: Some("active".to_string()),
+            to_state: "active".to_string(),
+            reason_code: "owner_directed".to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: Some(severity.to_string()),
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "pax".to_string(),
+            decided_at: decided_at.to_string(),
+            note: String::new(),
+            flag: None,
+            flag_action: None,
+            deletion_class: None,
+            deletion_approval: false,
+            batch_id: None,
+            tombstone: None,
+        };
+        out.push_str(&serde_json::to_string(&classify).unwrap());
+        out.push('\n');
+        let candidacy = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-seed-k".to_string(),
+            from_state: Some("active".to_string()),
+            to_state: "promotion_candidate".to_string(),
+            reason_code: "thresholds_met".to_string(),
+            target_artefact: Some(crate::lifecycle::TargetArtefact {
+                kind: "skill".to_string(),
+                id: "seeded".to_string(),
+                version: "0.1.0".to_string(),
+                home: "repo".to_string(),
+            }),
+            ..classify.clone()
+        };
+        out.push_str(&serde_json::to_string(&candidacy).unwrap());
+        out.push('\n');
+        fs::write(mem.join("lifecycle.jsonl"), out).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_promotion_binding_lane_law_and_backreference() {
+        let base = tmp_root("binding");
+        // General repo (promotion target surface).
+        let repo_g = base.join("repo_g");
+        let mem_g = repo_g.join(".ai").join("memory");
+        fs::create_dir_all(mem_g.join("archive")).unwrap();
+        // Restricted repo holding an nsfw lesson and an sfw lesson,
+        // both seeded as candidates.
+        let repo_r = base.join("repo_r");
+        fs::write(repo_r.join(".ai").join("lane"), "lane: restricted\n").unwrap_or(());
+        let mem_r = repo_r.join(".ai").join("memory");
+        fs::create_dir_all(mem_r.join("archive")).unwrap();
+        fs::create_dir_all(repo_r.join(".ai")).unwrap();
+        fs::write(repo_r.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        fs::write(
+            mem_r.join("archive").join("1700000000-worker-attempt-fix-r-701.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: fixture\n---\n# Attempt fix\n\nnsfw candidate body.\n",
+        )
+        .unwrap();
+        fs::write(
+            mem_r.join("archive").join("1700000100-worker-attempt-fix-r-702.md"),
+            "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nsfw restricted candidate body.\n",
+        )
+        .unwrap();
+        let uid_nsfw = "repo_r:.ai/memory/archive/1700000000-worker-attempt-fix-r-701.md";
+        let uid_sfw = "repo_r:.ai/memory/archive/1700000100-worker-attempt-fix-r-702.md";
+        // Two ledgers: one per repo — seed both into repo_r's ledger.
+        seed_candidate(&mem_r, uid_nsfw, "S2", "2026-01-01T00:00:00Z");
+        let extra = {
+            let mut path = mem_r.join("lifecycle.jsonl");
+            let prior = fs::read_to_string(&path).unwrap();
+            seed_candidate(&mem_r, uid_sfw, "S2", "2026-01-01T00:00:00Z");
+            let second = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{prior}{second}")).unwrap();
+            path
+        };
+        let _ = extra;
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo_r,
+            repo_b: repo_g,
+        };
+        let mut srv = server(&fx);
+        let hash_of = |srv: &McpServer, u: &str| {
+            srv.index
+                .lessons
+                .iter()
+                .find(|l| l.uid == u)
+                .unwrap()
+                .content_hash
+                .clone()
+        };
+        let hash_nsfw = hash_of(&srv, uid_nsfw);
+        let hash_sfw = hash_of(&srv, uid_sfw);
+        let target_g = serde_json::json!({"kind": "skill", "id": "x", "version": "0.1.0", "home": "repo_g"});
+        // NSFW lesson -> general surface: lane wall, even for Owner.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid_nsfw, "decided_by": "owner",
+                "content_hash": hash_nsfw, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": target_g, "rollback": "retire it"}),
+        );
+        assert!(err_text(&out).contains("lane_wall_refusal"), "{out}");
+        // SFW restricted-origin -> general surface: Pax refused,
+        // Owner required (§5.2).
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid_sfw, "decided_by": "pax",
+                "content_hash": hash_sfw, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": target_g, "rollback": "retire it"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_not_gatekeeper"), "{out}");
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid_sfw, "decided_by": "owner",
+                "content_hash": hash_sfw, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": target_g, "rollback": "retire it"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        // Artefact health + demotion (§4.4): a same-state
+        // artefact_retired event, then demotion to active.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid_sfw, "decided_by": "pax",
+                "content_hash": hash_sfw, "reason_code": "artefact_retired"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_r", "lesson_uid": uid_sfw, "decided_by": "pax",
+                "content_hash": hash_sfw, "reason_code": "artefact_retired", "to_state": "active"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert_eq!(out["result"]["structuredContent"]["state"], "active");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_promotion_backreference_file_check() {
+        let fx = signals_fixture();
+        let mut srv = server(&fx);
+        let (uid, hash) = lc_lesson_key(&srv);
+        // Walk to candidate.
+        let target = serde_json::json!({"kind": "skill", "id": "local-signal", "version": "0.1.0", "home": "repo_s"});
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "owner_directed", "severity": "S2"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "thresholds_met", "to_state": "promotion_candidate",
+                "generality_confirmed": true, "target_artefact": target}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        // Target home names a file that does not name the lesson:
+        // back-reference refused.
+        fs::write(
+            fx.repo_a.join("SKILL.md"),
+            "# A skill that does not cite its origin lesson.\n",
+        )
+        .unwrap();
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": {"kind": "skill", "id": "local-signal", "version": "0.1.0", "home": "repo_s/SKILL.md"},
+                "rollback": "retire it"}),
+        );
+        assert!(err_text(&out).contains("back-reference"), "{out}");
+        // Name the UID in the artefact: promotion lands.
+        fs::write(
+            fx.repo_a.join("SKILL.md"),
+            format!("# Skill\n\norigin_lesson: {uid}\n"),
+        )
+        .unwrap();
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_s", "lesson_uid": uid, "decided_by": "pax",
+                "content_hash": hash, "reason_code": "artefact_live", "to_state": "promoted",
+                "target_artefact": {"kind": "skill", "id": "local-signal", "version": "0.1.0", "home": "repo_s/SKILL.md"},
+                "rollback": "retire it"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let _ = fs::remove_dir_all(&fx.base);
     }
 
 }

@@ -49,7 +49,13 @@ pub const SEARCH_QUERY_MAX: usize = 256;
 pub const SEARCH_LIMIT_MAX: usize = 50;
 /// Maximum characters accepted for one proposed memory entry.
 pub const PROPOSE_CONTENT_MAX: usize = 64_000;
-const ENTRY_TEXT_MAX: usize = 64_000;
+/// Maximum characters of one memory file's text held in the index.
+/// Sized to hold the largest living ledger whole: torogao's lessons.md
+/// is ~148k chars and grows with every migration, and a smaller cap
+/// silently drops a file's tail from search, lessons, and get alike
+/// (the tail lessons existed but no search could find them). Raised
+/// from 64_000 by Owner ruling, 2026-11-28.
+const ENTRY_TEXT_MAX: usize = 1_000_000;
 const SNIPPET_MAX: usize = 300;
 const WALK_DEPTH_MAX: usize = 5;
 const WALK_FILES_MAX: usize = 2_000;
@@ -2330,6 +2336,75 @@ mod tests {
         assert_eq!(matches[0]["scope"], "repo_task");
         assert_eq!(matches[0]["subject"], "R-201");
         let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lessons_search_reaches_past_the_former_entry_text_cap() {
+        // Positive control for the ENTRY_TEXT_MAX raise (Owner ruling
+        // 2026-11-28). The fixture lessons.md carries one sentinel
+        // lesson whose only occurrence sits past the former 64,000-char
+        // cap: at the old cap the index held only the truncated head,
+        // so this search came back empty. Lane E's migration found
+        // the real case — torogao's lessons.md is ~148k chars and its
+        // tail lessons were present in the file but unsearchable.
+        let base = tmp_root("biglessons");
+        let repo = base.join("repo_big");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("inbox")).unwrap();
+        let mut body = String::from(
+            "---
+origin_lane: general
+content_label: sfw
+evidence: cap control fixture
+---
+# Lessons
+
+",
+        );
+        let filler = "filler lesson line: the quick brown fox jumps over the lazy dog.
+";
+        while body.chars().count() < 70_000 {
+            body.push_str(filler);
+        }
+        body.push_str(
+            "
+- cap sentinel lesson: the zqxjkvb sentinel marks the tail.
+",
+        );
+        fs::write(mem.join("lessons.md"), &body).unwrap();
+        let mut srv = McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: Some(base.join("outcomes.jsonl")),
+            roots: vec![repo],
+        })
+        .unwrap();
+        // The index now holds the file whole, past the former cap.
+        let entry = srv
+            .index
+            .entries
+            .iter()
+            .find(|e| e.rel == ".ai/memory/lessons.md")
+            .expect("lessons.md indexed");
+        assert!(
+            entry.text.chars().count() > 64_000,
+            "index truncated at {} chars",
+            entry.text.chars().count()
+        );
+        // And the tail lesson is findable through the tool surface.
+        let resp = call(
+            &mut srv,
+            "lessons_search",
+            serde_json::json!({"query": "zqxjkvb"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let v = &resp["result"]["structuredContent"];
+        let matches = v["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{}", v);
+        assert!(matches[0]["snippet"].as_str().unwrap().contains("zqxjkvb"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     // --- adversarial ------------------------------------------------------

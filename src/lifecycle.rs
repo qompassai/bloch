@@ -2565,12 +2565,32 @@ pub fn detect_regret_alerts(index: &FleetIndex) -> Vec<RegretAlert> {
                     &f.signature == watch
                 };
                 if hit && f.ts_epoch > deleted_epoch {
-                    let reviewed = index.lifecycle.events.iter().any(|(repo, e)| {
-                        repo == repo_of_tb
-                            && e.reason_code == "signature_recurrence"
-                            && e.lesson_uid == tb.lesson_uid
-                            && e.decided_epoch() >= f.ts_epoch
+                    // Reviewed: an Owner review event naming this
+                    // tombstone appears in the repo ledger AFTER
+                    // the deletion event (ledger order is the
+                    // authoritative sequence; epochs are
+                    // second-resolution and a review is recorded
+                    // when the alert is seen, which is after the
+                    // deletion by construction).
+                    let repo_events: Vec<&LifecycleEvent> = index
+                        .lifecycle
+                        .events
+                        .iter()
+                        .filter(|(repo, _)| repo == repo_of_tb)
+                        .map(|(_, e)| e)
+                        .collect();
+                    let del_pos = repo_events.iter().position(|e| {
+                        e.lesson_uid == tb.lesson_uid
+                            || (!tb.keyed && e.tombstone.as_ref().map(|t| &t.lesson_uid) == Some(&tb.lesson_uid))
                     });
+                    let reviewed = match del_pos {
+                        Some(p) => repo_events.iter().skip(p + 1).any(|e| {
+                            e.reason_code == "signature_recurrence"
+                                && e.lesson_uid == tb.lesson_uid
+                                && e.decided_by == "owner"
+                        }),
+                        None => false,
+                    };
                     let alert = RegretAlert {
                         tombstone_uid: tb.lesson_uid.clone(),
                         signature: f.signature.clone(),

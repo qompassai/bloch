@@ -2408,6 +2408,78 @@ impl McpServer {
                 "reason_code '{reason}' not in the controlled vocabulary"
             ))));
         }
+        // Deletion-regret review (§6.6): the lesson is gone, so a
+        // review names its tombstone. An Owner event with reason
+        // signature_recurrence, recorded against the tombstone's
+        // stored UID in its repo ledger, marks the alert reviewed
+        // and lifts the (a)/(b) pause. This is the only decide
+        // path that does not resolve a live lesson.
+        if reason == "signature_recurrence" {
+            if decided_by != "owner" {
+                return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
+                    "deletion-regret review is Owner-only (§6.6)".to_string(),
+                )));
+            }
+            let tb_pos = self
+                .index
+                .lifecycle
+                .tombstones
+                .iter()
+                .position(|tb| tb.lesson_uid == uid);
+            let Some(pos) = tb_pos else {
+                return Err(String::from(McpRefusal::LifecycleLessonNotFound(format!(
+                    "{uid} is neither a live lesson nor a tombstone"
+                ))));
+            };
+            if self.index.lifecycle.tombstone_repos.get(pos).map(|r| r.as_str())
+                != Some(repo_name.as_str())
+            {
+                return Err(String::from(McpRefusal::LifecycleLessonNotFound(format!(
+                    "tombstone {uid} does not live in repo {repo_name}"
+                ))));
+            }
+            let repo_root = self
+                .index
+                .repo(&repo_name)
+                .map(|r| r.root.clone())
+                .ok_or_else(|| {
+                    String::from(McpRefusal::RepoNotFound(repo_name.clone()))
+                })?;
+            let now0 = now_epoch();
+            let event = crate::lifecycle::LifecycleEvent {
+                event_id: format!("lc-{}-review", now0),
+                lesson_uid: uid.clone(),
+                content_hash: String::new(),
+                from_state: Some("deleted".to_string()),
+                to_state: "deleted".to_string(),
+                reason_code: reason.clone(),
+                signal_snapshot: serde_json::json!({}),
+                evidence: vec![],
+                successor_uid: None,
+                target_artefact: None,
+                severity: None,
+                origin_lane: "general".to_string(),
+                content_label: "sfw".to_string(),
+                proposed_by: proposed_by.clone(),
+                decided_by: decided_by.clone(),
+                decided_at: iso8601_utc(now0),
+                note: arg_str(args, "note").unwrap_or_default(),
+                flag: None,
+                flag_action: None,
+                deletion_class: None,
+                deletion_approval: false,
+                batch_id: arg_str(args, "batch_id"),
+                tombstone: None,
+            };
+            crate::lifecycle::append_ledger_event(&repo_root, &event)
+                .map_err(|e| String::from(McpRefusal::WriteFailed(e)))?;
+            self.rebuild().map_err(|e| e.to_string())?;
+            return Ok(serde_json::json!({
+                "lesson_uid": uid,
+                "regret_reviewed": true,
+                "state": "deleted",
+            }));
+        }
         let (idx, repo) = self.lifecycle_lesson(&repo_name, &uid)?;
         let repo_root = repo.root.clone();
         let lesson = self.index.lessons[idx].clone();
@@ -2833,35 +2905,292 @@ impl McpServer {
         }))
     }
 
-    /// The deletion arm of `lifecycle_decide`. In B-4 this
-    /// validates the Owner/class gates and refuses execution:
-    /// tombstone-first execution lands with the B-6 machinery.
-    /// Quarterly approvals are recorded through the same-state
-    /// `deletion_approval` path in the caller.
+    /// The deletion arm of `lifecycle_decide` (SPEC §6). Owner-
+    /// only, hash-bound (checked by the caller), tombstone-first:
+    /// the terminal ledger event carrying the tombstone is
+    /// appended before any content is removed, and the tombstone
+    /// is size-checked before it is written. Classes (a)/(b)
+    /// additionally require cold/archive state, the dwell, and
+    /// two Owner approvals in separate quarterly batches >= 30
+    /// days apart; class (c) requires the containment hold and
+    /// keys the tombstone when it lands in a general-facing repo.
     fn lifecycle_decide_deletion(
         &mut self,
         args: &serde_json::Value,
-        _lesson: &LessonEntry,
-        _lc: &crate::lifecycle::LessonLifecycle,
-        _repo_root: &Path,
+        lesson: &LessonEntry,
+        lc: &crate::lifecycle::LessonLifecycle,
+        repo_root: &Path,
         decided_by: &str,
-        _proposed_by: &str,
-        _reason: &str,
-        _now: i64,
+        proposed_by: &str,
+        reason: &str,
+        now: i64,
     ) -> ToolResult {
+        use crate::lifecycle::*;
         if decided_by != "owner" {
             return Err(String::from(McpRefusal::LifecycleNotGatekeeper(
                 "deletion is Owner-only in v1 (§5.2)".to_string(),
             )));
         }
-        if arg_str(args, "deletion_class").is_none() {
-            return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+        let class = arg_str(args, "deletion_class").ok_or_else(|| {
+            String::from(McpRefusal::LifecycleDeletionRefused(
                 "a deletion must name its §6.3 class".to_string(),
+            ))
+        })?;
+        if class != reason {
+            return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                "reason_code '{reason}' does not match deletion_class '{class}'"
+            ))));
+        }
+        let th = self.policy.lifecycle_thresholds.clone();
+        let uid = lesson.uid.clone();
+        let pointer = arg_str(args, "replacement_pointer").unwrap_or_default();
+        if pointer.trim().is_empty() {
+            return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                "a deletion must name its replacement pointer (successor, correction record, or policy record) (§6.5)".to_string(),
             )));
         }
-        Err(String::from(McpRefusal::LifecycleDeletionRefused(
-            "deletion execution lands with the B-6 tombstone machinery; approvals may be recorded now via deletion_approval".to_string(),
-        )))
+        let summary = arg_str(args, "summary")
+            .unwrap_or_else(|| "removed under the lifecycle deletion classes".to_string());
+        if summary.chars().count() > th.tombstone_summary_max {
+            return Err(String::from(McpRefusal::LifecycleTombstoneInvalid(format!(
+                "tombstone summary exceeds {} chars",
+                th.tombstone_summary_max
+            ))));
+        }
+        // Signatures retained for §6.6 recurrence detection.
+        let lesson_idx = self
+            .index
+            .lessons
+            .iter()
+            .position(|l| l.uid == uid)
+            .unwrap_or(usize::MAX);
+        let raw_signatures: Vec<String> = self
+            .index
+            .lineage
+            .lesson_signatures
+            .iter()
+            .filter(|(i, _, _)| *i == lesson_idx)
+            .map(|(_, s, _)| s.clone())
+            .collect();
+        let keyed = class == "policy_containment"
+            && self
+                .index
+                .repo(&lesson.repo)
+                .map(|r| r.lane == Lane::General)
+                .unwrap_or(false);
+        let mut signature_watch: Vec<String> = raw_signatures.clone();
+        let (tb_uid, tb_hash) = if class == "policy_containment" {
+            // §6.3(c): no dwell, no second review — the hold and
+            // the Owner decision are the gate. The hold itself was
+            // fenced by the caller.
+            if !lc.containment_hold {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                    "class (c) is reachable only under a containment hold (§6.3)".to_string(),
+                )));
+            }
+            if keyed {
+                let key = self.policy.lifecycle_audit_key.clone().ok_or_else(|| {
+                    String::from(McpRefusal::LifecycleDeletionRefused(
+                        "class-(c) deletion in a general-facing repo requires the audit key (lifecycle_audit_key policy line); absent key = fail closed (§6.5)".to_string(),
+                    ))
+                })?;
+                signature_watch = raw_signatures
+                    .iter()
+                    .map(|s| format!("sha256:{}", sha256_hex(s.as_bytes())))
+                    .collect();
+                (
+                    hmac_sha256_hex(&key, uid.as_bytes()),
+                    hmac_sha256_hex(&key, lesson.content_hash.as_bytes()),
+                )
+            } else {
+                (uid.clone(), lesson.content_hash.clone())
+            }
+        } else {
+            // Classes (a)/(b): regret pause, state, dwell, and the
+            // two-quarterly-approvals rule.
+            if deletions_paused(&self.index) {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                    "classes (a)/(b) are paused by an unreviewed deletion-regret alert (§6.6)".to_string(),
+                )));
+            }
+            if !matches!(
+                lc.state,
+                LifecycleState::RelegatedCold | LifecycleState::Archived
+            ) {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                    "class ({}) deletion requires relegated_cold or archived state, not {} (§6.2)",
+                    if class == "duplicate_contained" { "a" } else { "b" },
+                    lc.state.as_str()
+                ))));
+            }
+            let dwell = lc
+                .entered_state_epoch
+                .map(|e| (now - e) / 86_400)
+                .unwrap_or(0);
+            if dwell < th.deletion_dwell_days {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                    "deletion dwell unmet: {dwell}d in {} (need {}d)",
+                    lc.state.as_str(),
+                    th.deletion_dwell_days
+                ))));
+            }
+            let approvals: Vec<(String, i64)> = lc
+                .deletion_approvals
+                .iter()
+                .filter(|(c, _, _)| c == &class)
+                .map(|(_, b, e)| (b.clone().unwrap_or_default(), *e))
+                .collect();
+            let batches: std::collections::BTreeSet<&String> =
+                approvals.iter().map(|(b, _)| b).collect();
+            let span = match (approvals.iter().map(|(_, e)| *e).min(), approvals.iter().map(|(_, e)| *e).max()) {
+                (Some(lo), Some(hi)) => (hi - lo) / 86_400,
+                _ => 0,
+            };
+            if batches.len() < 2 || span < th.deletion_review_gap_days {
+                return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                    "class ({}) deletion needs approvals in two separate quarterly batches >= {} days apart; found {} batch(es) spanning {span}d (§6.2)",
+                    if class == "duplicate_contained" { "a" } else { "b" },
+                    th.deletion_review_gap_days,
+                    batches.len()
+                ))));
+            }
+            match class.as_str() {
+                "duplicate_contained" => {
+                    let successor_uid = arg_str(args, "successor_uid")
+                        .or_else(|| Some(pointer.clone()))
+                        .unwrap();
+                    let succ_idx = self
+                        .index
+                        .lessons
+                        .iter()
+                        .position(|l| l.uid == successor_uid)
+                        .ok_or_else(|| {
+                            String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                                "successor {successor_uid} does not resolve to a live lesson"
+                            )))
+                        })?;
+                    let succ_text = self.index.lessons[succ_idx].text.clone();
+                    match containment_check(&lesson.text, &succ_text) {
+                        ContainmentVerdict::Contained => {}
+                        ContainmentVerdict::NearDuplicate { overlap } => {
+                            return Err(String::from(McpRefusal::LifecycleNearDuplicate(format!(
+                                "overlap {:.2} is near-duplicate, not containment: merge instead of deleting (§6.3a)",
+                                overlap
+                            ))));
+                        }
+                        ContainmentVerdict::NotContained => {
+                            return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                                "the successor does not provably contain this lesson (§6.3a)".to_string(),
+                            )));
+                        }
+                    }
+                    let succ = &self.index.lessons[succ_idx];
+                    let rank = |l: ContentLabel| match l {
+                        ContentLabel::Nsfw => 1,
+                        ContentLabel::Sfw => 0,
+                    };
+                    if rank(succ.label.content_label) < rank(lesson.label.content_label) {
+                        return Err(String::from(McpRefusal::LifecycleDeletionRefused(
+                            "the retained successor is less strictly labelled than the deleted lesson (§6.3a)".to_string(),
+                        )));
+                    }
+                }
+                "invalidated_corrected" => {
+                    // The correction record must name the lesson.
+                    let correction = repo_root.join(&pointer);
+                    let names = correction
+                        .exists()
+                        && std::fs::read_to_string(&correction)
+                            .map(|t| t.contains(&uid))
+                            .unwrap_or(false);
+                    if !names {
+                        return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                            "correction record {pointer} does not resolve to a file naming {uid} (§6.3b)"
+                        ))));
+                    }
+                }
+                other => {
+                    return Err(String::from(McpRefusal::LifecycleDeletionRefused(format!(
+                        "unknown deletion class '{other}'"
+                    ))));
+                }
+            }
+            (uid.clone(), lesson.content_hash.clone())
+        };
+        let tombstone = Tombstone {
+            lesson_uid: tb_uid,
+            content_hash: tb_hash,
+            summary: summary.clone(),
+            reason_class: class.clone(),
+            replacement_pointer: pointer.clone(),
+            decided_by: decided_by.to_string(),
+            decided_at: iso8601_utc(now),
+            origin_lane: lesson.label.origin_lane.as_str().to_string(),
+            content_label: lesson.label.content_label.as_str().to_string(),
+            signature_watch,
+            keyed,
+        };
+        let serialised = serde_json::to_string(&tombstone).unwrap_or_default();
+        if serialised.len() > th.tombstone_max_bytes {
+            return Err(String::from(McpRefusal::LifecycleTombstoneInvalid(format!(
+                "tombstone serialises to {} bytes (budget {})",
+                serialised.len(),
+                th.tombstone_max_bytes
+            ))));
+        }
+        let signals = compute_signals(&self.index, lesson_idx, now);
+        let event = LifecycleEvent {
+            event_id: format!(
+                "lc-{}-{}-{}",
+                now,
+                self.index.lifecycle.events.len() + 1,
+                &lesson.content_hash[..8]
+            ),
+            lesson_uid: uid.clone(),
+            content_hash: lesson.content_hash.clone(),
+            from_state: Some(lc.state.as_str().to_string()),
+            to_state: "deleted".to_string(),
+            reason_code: reason.to_string(),
+            signal_snapshot: signals.to_json(),
+            evidence: vec![],
+            successor_uid: arg_str(args, "successor_uid"),
+            target_artefact: None,
+            severity: lc.severity.map(|s| s.as_str().to_string()),
+            origin_lane: lesson.label.origin_lane.as_str().to_string(),
+            content_label: lesson.label.content_label.as_str().to_string(),
+            proposed_by: proposed_by.to_string(),
+            decided_by: decided_by.to_string(),
+            decided_at: iso8601_utc(now),
+            note: arg_str(args, "note").unwrap_or_default(),
+            flag: None,
+            flag_action: None,
+            deletion_class: Some(class.clone()),
+            deletion_approval: false,
+            batch_id: arg_str(args, "batch_id"),
+            tombstone: Some(tombstone.clone()),
+        };
+        // Tombstone first (§6.5): the ledger event lands before
+        // any content moves.
+        append_ledger_event(repo_root, &event)
+            .map_err(|e| String::from(McpRefusal::WriteFailed(e)))?;
+        // Content removal at the current index granularity:
+        // attempt-fix files are deleted; a lessons.md lesson
+        // removes the whole file (section granularity is the
+        // named lineage-productionising gap).
+        let source_path = repo_root.join(&lesson.source);
+        let removed = if source_path.is_file() {
+            std::fs::remove_file(&source_path).is_ok()
+        } else {
+            false
+        };
+        self.rebuild().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "content_removed": removed,
+            "event_id": event.event_id,
+            "lesson_uid": uid,
+            "state": "deleted",
+            "tombstone": serde_json::to_value(&tombstone).unwrap_or(serde_json::Value::Null),
+        }))
     }
 
     fn tool_outcome_record(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -5676,6 +6005,416 @@ evidence: cap control fixture
                 "rollback": "retire it"}),
         );
         assert_eq!(out["result"]["isError"], false, "{out}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- B-6: deletion machinery (fixtures only) --------------------------
+
+    /// Seed a lesson into relegated_cold at an old date with
+    /// severity classified, via its repo ledger.
+    fn seed_cold(mem: &Path, uid: &str) {
+        let mut out = lc_event("lc-d-g", uid, None, "active", "genesis", "2024-01-01T00:00:00Z");
+        out.push('\n');
+        let base_ev = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-d-c".to_string(),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: Some("active".to_string()),
+            to_state: "active".to_string(),
+            reason_code: "owner_directed".to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: Some("S2".to_string()),
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "pax".to_string(),
+            decided_at: "2024-02-01T00:00:00Z".to_string(),
+            note: String::new(),
+            flag: None,
+            flag_action: None,
+            deletion_class: None,
+            deletion_approval: false,
+            batch_id: None,
+            tombstone: None,
+        };
+        out.push_str(&serde_json::to_string(&base_ev).unwrap());
+        out.push('\n');
+        let relegate = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-d-r".to_string(),
+            from_state: Some("active".to_string()),
+            to_state: "relegated_cold".to_string(),
+            reason_code: "uncorroborated".to_string(),
+            decided_at: "2024-06-01T00:00:00Z".to_string(),
+            ..base_ev.clone()
+        };
+        out.push_str(&serde_json::to_string(&relegate).unwrap());
+        out.push('\n');
+        fs::write(mem.join("lifecycle.jsonl"), out).unwrap();
+    }
+
+    fn seed_approval(mem: &Path, uid: &str, class: &str, batch: &str, at: &str) {
+        let ev = crate::lifecycle::LifecycleEvent {
+            event_id: format!("lc-ap-{batch}"),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: Some("relegated_cold".to_string()),
+            to_state: "relegated_cold".to_string(),
+            reason_code: class.to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: Some("S2".to_string()),
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "owner".to_string(),
+            decided_at: at.to_string(),
+            note: String::new(),
+            flag: None,
+            flag_action: None,
+            deletion_class: Some(class.to_string()),
+            deletion_approval: true,
+            batch_id: Some(batch.to_string()),
+            tombstone: None,
+        };
+        let path = mem.join("lifecycle.jsonl");
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&serde_json::to_string(&ev).unwrap());
+        text.push('\n');
+        fs::write(path, text).unwrap();
+    }
+
+    fn deletion_fixture() -> (Fixture, String, String) {
+        let base = tmp_root("deletion");
+        let repo = base.join("repo_d");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        // The contained lesson and its retained successor (the
+        // successor's text contains the lesson's verbatim).
+        fs::write(
+            mem.join("archive").join("1700000000-worker-attempt-fix-r-801.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa.\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("1700000100-worker-attempt-fix-r-802.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa. lambda mu nu xi omicron pi rho sigma tau.\n",
+        )
+        .unwrap();
+        let uid_d = "repo_d:.ai/memory/archive/1700000000-worker-attempt-fix-r-801.md";
+        let uid_s = "repo_d:.ai/memory/archive/1700000100-worker-attempt-fix-r-802.md";
+        seed_cold(&mem, uid_d);
+        // Signature evidence for the regret watch.
+        let stamp = LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "fixture".to_string(),
+        };
+        let mut ev = crate::roadmap::AttemptEvent::new("R-801", "fail", "worker", &stamp);
+        ev.signature = "sig-del".to_string();
+        ev.ts = "2024-01-02T00:00:00Z".to_string();
+        fs::write(
+            mem.join("attempts.jsonl"),
+            crate::roadmap::attempt_to_json(&ev) + "\n",
+        )
+        .unwrap();
+        let repo_b = base.join("repo_none");
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: repo,
+            repo_b,
+        };
+        fs::create_dir_all(&fx.repo_b).unwrap();
+        (fx, uid_d.to_string(), uid_s.to_string())
+    }
+
+    #[test]
+    fn lifecycle_deletion_class_a_two_batch_rule() {
+        let (fx, uid_d, uid_s) = deletion_fixture();
+        let mem = fx.repo_a.join(".ai").join("memory");
+        // One seeded quarterly approval (2026-08-01, batch lc-q3).
+        seed_approval(&mem, &uid_d, "duplicate_contained", "lc-q3-2026", "2026-08-01T00:00:00Z");
+        let mut srv = server(&fx);
+        let hash = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.uid == uid_d)
+            .unwrap()
+            .content_hash
+            .clone();
+        let delete_args = |hash: &str| {
+            serde_json::json!({"repo": "repo_d", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained", "to_state": "deleted",
+                "deletion_class": "duplicate_contained", "successor_uid": uid_s,
+                "replacement_pointer": uid_s, "summary": "contained in the retained successor"})
+        };
+        // Single-batch approval: execution refused.
+        let out = call(&mut srv, "lifecycle_decide", delete_args(&hash));
+        assert!(err_text(&out).contains("lifecycle_deletion_refused"), "{out}");
+        assert!(err_text(&out).contains("two separate quarterly batches"), "{out}");
+        // Second approval, a later batch, recorded through the tool.
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_d", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained",
+                "deletion_class": "duplicate_contained", "deletion_approval": true,
+                "batch_id": "lc-q4-2026"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        // Execution now lands: tombstone first, content removed.
+        let out = call(&mut srv, "lifecycle_decide", delete_args(&hash));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert_eq!(out["result"]["structuredContent"]["state"], "deleted");
+        assert_eq!(out["result"]["structuredContent"]["content_removed"], true);
+        assert_eq!(
+            out["result"]["structuredContent"]["tombstone"]["lesson_uid"],
+            uid_d
+        );
+        assert!(
+            serde_json::to_string(&out["result"]["structuredContent"]["tombstone"])
+                .unwrap()
+                .len()
+                <= 512 + 64,
+            "tombstone stays within budget"
+        );
+        // The lesson is gone from search; the tombstone surfaces
+        // in the state summary.
+        let st = call(
+            &mut srv,
+            "lifecycle_state",
+            serde_json::json!({"clearance": "all"}),
+        );
+        let tombs = st["result"]["structuredContent"]["tombstones"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0]["lesson_uid"], uid_d);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lifecycle_deletion_near_duplicate_routed_to_merge() {
+        let base = tmp_root("neardup");
+        let repo = base.join("repo_n");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        // High token overlap, neither contains the other.
+        fs::write(
+            mem.join("archive").join("1700000000-worker-attempt-fix-r-811.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu.\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("1700000100-worker-attempt-fix-r-812.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa nu xi.\n",
+        )
+        .unwrap();
+        let uid_d = "repo_n:.ai/memory/archive/1700000000-worker-attempt-fix-r-811.md";
+        let uid_s = "repo_n:.ai/memory/archive/1700000100-worker-attempt-fix-r-812.md";
+        seed_cold(&mem, uid_d);
+        seed_approval(&mem, uid_d, "duplicate_contained", "lc-q2-2026", "2026-05-01T00:00:00Z");
+        seed_approval(&mem, uid_d, "duplicate_contained", "lc-q3-2026", "2026-08-01T00:00:00Z");
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo,
+            repo_b: base.join("repo_none"),
+        };
+        fs::create_dir_all(&fx.repo_b).unwrap();
+        let mut srv = server(&fx);
+        let hash = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.uid == uid_d)
+            .unwrap()
+            .content_hash
+            .clone();
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_n", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained", "to_state": "deleted",
+                "deletion_class": "duplicate_contained", "successor_uid": uid_s,
+                "replacement_pointer": uid_s, "summary": "near duplicate"}),
+        );
+        assert!(err_text(&out).contains("lifecycle_near_duplicate"), "{out}");
+        assert!(err_text(&out).contains("merge"), "{out}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_deletion_class_c_keyed_tombstone_and_breach_control() {
+        // Planted-breach control (§6.7): a held lesson in a
+        // general-facing repo deletes under class (c) with a
+        // KEYED tombstone — the tombstone must not be usable as
+        // an oracle for what was removed. Without the audit key
+        // the same deletion refuses, fail closed.
+        let base = tmp_root("classc");
+        let repo = base.join("repo_c");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(
+            mem.join("archive").join("1700000000-worker-attempt-fix-r-821.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nbreach fixture body that must leave no oracle.\n",
+        )
+        .unwrap();
+        let uid = "repo_c:.ai/memory/archive/1700000000-worker-attempt-fix-r-821.md";
+        let mut ledger = lc_event("lc-c-g", uid, None, "active", "genesis", "2026-01-01T00:00:00Z");
+        ledger.push('\n');
+        let hold = crate::lifecycle::LifecycleEvent {
+            event_id: "lc-c-h".to_string(),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: Some("active".to_string()),
+            to_state: "active".to_string(),
+            reason_code: "policy_containment".to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: Some("S1".to_string()),
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "owner".to_string(),
+            decided_at: "2026-02-01T00:00:00Z".to_string(),
+            note: String::new(),
+            flag: Some("containment_hold".to_string()),
+            flag_action: Some("set".to_string()),
+            deletion_class: None,
+            deletion_approval: false,
+            batch_id: None,
+            tombstone: None,
+        };
+        ledger.push_str(&serde_json::to_string(&hold).unwrap());
+        ledger.push('\n');
+        fs::write(mem.join("lifecycle.jsonl"), ledger).unwrap();
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo,
+            repo_b: base.join("repo_none"),
+        };
+        fs::create_dir_all(&fx.repo_b).unwrap();
+        // Server WITHOUT the audit key: fail closed.
+        let mut srv = server(&fx);
+        let hash = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.uid == uid)
+            .unwrap()
+            .content_hash
+            .clone();
+        let args = serde_json::json!({"repo": "repo_c", "lesson_uid": uid, "decided_by": "owner",
+            "content_hash": hash, "reason_code": "policy_containment", "to_state": "deleted",
+            "deletion_class": "policy_containment",
+            "replacement_pointer": "policy record fixture", "summary": "policy containment removal"});
+        let out = call(&mut srv, "lifecycle_decide", args.clone());
+        assert!(err_text(&out).contains("audit key"), "{out}");
+        // Server WITH the audit key: keyed tombstone lands.
+        let policy_path = fx.base.join("appa-key.toml");
+        fs::write(
+            &policy_path,
+            format!("{}\nlifecycle_audit_key {}\n", policy_text(), "ab".repeat(32)),
+        )
+        .unwrap();
+        let mut srv2 = McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+        })
+        .unwrap();
+        let out = call(&mut srv2, "lifecycle_decide", args);
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let tb = &out["result"]["structuredContent"]["tombstone"];
+        assert_eq!(tb["keyed"], true);
+        assert_ne!(tb["lesson_uid"], uid, "keyed tombstone must not carry the raw UID");
+        assert_ne!(tb["content_hash"], hash);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_deletion_regret_pause_and_review() {
+        let (fx, uid_d, uid_s) = deletion_fixture();
+        let mem = fx.repo_a.join(".ai").join("memory");
+        seed_approval(&mem, &uid_d, "duplicate_contained", "lc-q3-2026", "2026-08-01T00:00:00Z");
+        seed_approval(&mem, &uid_d, "duplicate_contained", "lc-q4-2026", "2026-11-01T00:00:00Z");
+        let mut srv = server(&fx);
+        let hash = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.uid == uid_d)
+            .unwrap()
+            .content_hash
+            .clone();
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_d", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained", "to_state": "deleted",
+                "deletion_class": "duplicate_contained", "successor_uid": uid_s,
+                "replacement_pointer": uid_s, "summary": "contained in the retained successor"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        // The watched signature recurs after deletion.
+        let stamp = LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "fixture".to_string(),
+        };
+        let mut ev = crate::roadmap::AttemptEvent::new("R-803", "fail", "worker", &stamp);
+        ev.signature = "sig-del".to_string();
+        ev.ts = "2026-12-01T00:00:00Z".to_string();
+        let attempts_path = mem.join("attempts.jsonl");
+        let mut text = fs::read_to_string(&attempts_path).unwrap();
+        text.push_str(&(crate::roadmap::attempt_to_json(&ev) + "\n"));
+        fs::write(&attempts_path, text).unwrap();
+        let mut srv2 = server(&fx);
+        let st = call(
+            &mut srv2,
+            "lifecycle_state",
+            serde_json::json!({"clearance": "all"}),
+        );
+        let alerts = st["result"]["structuredContent"]["regret_alerts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(alerts.len(), 1, "{st}");
+        assert_eq!(alerts[0]["reviewed"], false);
+        assert_eq!(alerts[0]["signature"], "sig-del");
+        // Owner review marks it reviewed.
+        let out = call(
+            &mut srv2,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_d", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": "review", "reason_code": "signature_recurrence",
+                "note": "recurrence reviewed: the successor still covers the case"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let st = call(
+            &mut srv2,
+            "lifecycle_state",
+            serde_json::json!({"clearance": "all"}),
+        );
+        let alerts = st["result"]["structuredContent"]["regret_alerts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(alerts[0]["reviewed"], true, "{st}");
         let _ = fs::remove_dir_all(&fx.base);
     }
 

@@ -30,7 +30,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::roadmap::{ContentLabel, Lane};
+use crate::roadmap::{parse_task_id, ContentLabel, Lane};
 use crate::McpRefusal;
 
 /// Maximum bytes read back from one outcome store file.
@@ -173,7 +173,8 @@ fn de_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ContentLabel, D::E
 }
 
 /// One finished run's outcome record (INDEX §2.3). Every field is
-/// required at intake; the lane fields are enforced by
+/// required at intake except `task` (optional from birth, Owner
+/// ruling 2026-11-28); the lane fields are enforced by
 /// [`OutcomeRecord::from_intake_json`], the single write gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutcomeRecord {
@@ -198,6 +199,14 @@ pub struct OutcomeRecord {
     /// Skill ids used by the run (skill trust is computed from these).
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Roadmap task the run served (`R-###`), when the recording
+    /// context knows it (Owner ruling 2026-11-28, lineage spike
+    /// round 2). Absent means unjoined — the record predates the
+    /// field or the run served no roadmap task — and is never
+    /// inferred or backfilled. Serialised only when present, so
+    /// pre-field store lines and readers are unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     /// Provenance lane, from birth.
     #[serde(serialize_with = "ser_lane", deserialize_with = "de_lane")]
     pub origin_lane: Lane,
@@ -249,6 +258,13 @@ impl OutcomeRecord {
             return Err(String::from(McpRefusal::InvalidOutcome(format!(
                 "asked exceeds {ASKED_MAX} chars"
             ))));
+        }
+        if let Some(task) = &self.task {
+            if parse_task_id(task).is_none() {
+                return Err(String::from(McpRefusal::InvalidOutcome(format!(
+                    "task '{task}' is not a roadmap task id (R-###)"
+                ))));
+            }
         }
         if self.evidence.trim().is_empty() {
             return Err(String::from(McpRefusal::UnlabelledOutcome(
@@ -327,6 +343,19 @@ impl OutcomeRecord {
                 return Err(String::from(McpRefusal::MissingResult(
                     "result must be one of ok|failed|abandoned".to_string(),
                 )));
+            }
+        }
+        // `task` is the one optional field: absent or null means
+        // unjoined and is accepted exactly as before the field
+        // existed; present means it must be a roadmap task id —
+        // a malformed task is refused, never defaulted or dropped.
+        match obj.get("task") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if parse_task_id(s).is_some() => {}
+            Some(other) => {
+                return Err(String::from(McpRefusal::InvalidOutcome(format!(
+                    "task must be a roadmap task id (R-###); got {other}"
+                ))));
             }
         }
         let record: OutcomeRecord = serde_json::from_value(value.clone())
@@ -551,6 +580,56 @@ mod tests {
         let rec = OutcomeRecord::from_intake_json(&v).unwrap();
         assert_eq!(rec.origin_lane, Lane::Restricted);
         assert!(!rec.visible_to_general());
+    }
+
+    #[test]
+    fn intake_accepts_an_optional_task_and_round_trips_it() {
+        // Round 2 of the lineage spike: a present, well-formed task
+        // lands on the record and survives the store round-trip.
+        let mut v = intake();
+        v["task"] = serde_json::json!("R-101");
+        let rec = OutcomeRecord::from_intake_json(&v).unwrap();
+        assert_eq!(rec.task.as_deref(), Some("R-101"));
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(line.contains("\"task\":\"R-101\""), "{line}");
+        let back: OutcomeRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, rec);
+    }
+
+    #[test]
+    fn intake_without_task_is_unjoined_and_serialises_without_it() {
+        // Backward compatibility, both directions: a pre-field
+        // intake (no `task` key) parses as unjoined, and an unjoined
+        // record writes no `task` key, so old store readers and old
+        // store lines are untouched. An explicit null is unjoined too.
+        let rec = OutcomeRecord::from_intake_json(&intake()).unwrap();
+        assert_eq!(rec.task, None);
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(!line.contains("\"task\""), "{line}");
+        let mut v = intake();
+        v["task"] = serde_json::Value::Null;
+        let rec = OutcomeRecord::from_intake_json(&v).unwrap();
+        assert_eq!(rec.task, None);
+        // A pre-field store line (the 12-key shape) still reads back.
+        let legacy = r#"{"outcome_id":"out-0","server":"phlow","asked":"old run","produced":[],"result":"ok","verification":"tool_checked","cost":{"wall_secs":1,"tokens":2,"disk_bytes":3},"skills":[],"origin_lane":"general","content_label":"sfw","evidence":"gate log","recorded_at_epoch":1791300000}"#;
+        let rec: OutcomeRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.task, None);
+    }
+
+    #[test]
+    fn intake_refuses_a_malformed_task() {
+        // Adversarial: a present-but-malformed task refuses the
+        // write — it is never dropped, defaulted, or guessed at.
+        for bad in ["banana", "R-1", "R-100", "r-101", "", "R-10x"] {
+            let mut v = intake();
+            v["task"] = serde_json::json!(bad);
+            let err = OutcomeRecord::from_intake_json(&v).unwrap_err();
+            assert!(err.starts_with("invalid_outcome"), "{bad}: {err}");
+        }
+        let mut v = intake();
+        v["task"] = serde_json::json!(101);
+        let err = OutcomeRecord::from_intake_json(&v).unwrap_err();
+        assert!(err.starts_with("invalid_outcome"), "{err}");
     }
 
     #[test]

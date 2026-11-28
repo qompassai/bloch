@@ -101,7 +101,8 @@ pub struct LeaseRecord {
 /// Line grammar (one statement per line, `#` comments):
 /// `repo <name> lane <general|restricted>`,
 /// `clearance <caller> <general|restricted|all>`,
-/// `lease <repo> <holder> <generation> <expires_epoch>`.
+/// `lease <repo> <holder> <generation> <expires_epoch>`,
+/// `lifecycle <key> <value>`, `lifecycle_audit_key <hex>`.
 #[derive(Debug, Clone, Default)]
 pub struct AppaPolicy {
     /// Caller name → clearance.
@@ -110,6 +111,14 @@ pub struct AppaPolicy {
     pub leases: Vec<LeaseRecord>,
     /// Repo name → lane override.
     pub repo_lanes: HashMap<String, Lane>,
+    /// Lesson-lifecycle threshold set (SPEC bloch-lifecycle §8.1:
+    /// thresholds as versioned policy data, `lifecycle <key> <value>`
+    /// lines; defaults are the adopted v1 set).
+    pub lifecycle_thresholds: crate::lifecycle::ThresholdSet,
+    /// Fleet audit key for class-(c) tombstone HMAC (§6.5), from a
+    /// `lifecycle_audit_key <hex>` line. Absent = class-(c)
+    /// tombstones in general-facing repos cannot be written.
+    pub lifecycle_audit_key: Option<Vec<u8>>,
 }
 
 /// Parse policy text (see [`AppaPolicy`] for the grammar). Malformed
@@ -137,6 +146,14 @@ pub fn parse_policy(text: &str) -> AppaPolicy {
                     _ => Clearance::GeneralOnly,
                 };
                 policy.clearances.insert(caller.to_string(), clearance);
+            }
+            ["lifecycle", key, value] => {
+                policy.lifecycle_thresholds.apply_override(key, value);
+            }
+            ["lifecycle_audit_key", hex] => {
+                if let Some(k) = crate::lifecycle::hex_decode(hex) {
+                    policy.lifecycle_audit_key = Some(k);
+                }
             }
             ["lease", repo, holder, generation, expires] => {
                 if let (Ok(g), Ok(e)) = (generation.parse::<u64>(), expires.parse::<i64>()) {
@@ -2406,6 +2423,125 @@ mod tests {
         srv.rebuild().unwrap();
         let after = call(&mut srv, "memory_search", q);
         assert_eq!(before, after, "rebuild must not change answers");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- lifecycle benchmark (SPEC bloch-lifecycle B-0) ---------------
+
+    /// The frozen benchmark corpus (tests/lifecycle_benchmark.json):
+    /// two repos whose lessons are all `active` by base state, so the
+    /// pre-lifecycle default search and the tiered default search are
+    /// directly comparable on it. bench_a is general-lane; bench_b is
+    /// restricted-lane with one nsfw lessons.md (the leak query's
+    /// target) and one nsfw attempt-fix.
+    fn benchmark_fixture() -> Fixture {
+        let base = tmp_root("benchmark");
+        let bench_a = base.join("bench_a");
+        let bench_b = base.join("bench_b");
+        let repo_empty = base.join("repo_empty");
+        fs::create_dir_all(&repo_empty).unwrap();
+        let mem_a = bench_a.join(".ai").join("memory");
+        fs::create_dir_all(mem_a.join("archive")).unwrap();
+        fs::write(
+            mem_a.join("lessons.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\nsubject: sprocket torque calibration\n---\n# Lessons\n\nsprocket torque calibration for the widget press: tighten to forty newton metres and re-check after thermal cycling.\n",
+        )
+        .unwrap();
+        let sfw_general = "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\n";
+        for (name, body) in [
+            ("1700000100-worker-attempt-fix-r-301.md", "cargo build error E0308 mismatched types: annotate the expected type at the call site instead of coercing."),
+            ("1700000200-worker-attempt-fix-r-302.md", "cargo test failure trait bound not satisfied: add the missing trait import to the module prelude."),
+            ("1700000300-worker-attempt-fix-r-303.md", "blender segfault on ik constraint load: the arch build crashes; use the official build for ik rigs."),
+            ("1700000400-worker-attempt-fix-r-304.md", "unity kharma scheme handler missing: register the scheme in the desktop entry mime types."),
+            ("1700000500-worker-attempt-fix-r-305.md", "git push permission denied over https: an insteadOf rule rewrites the remote to ssh; embed the token in the url."),
+            ("1700000600-worker-attempt-fix-r-306.md", "pinentry curses fails over ssh with inappropriate ioctl: terminal sessions need the tty pinentry."),
+            ("1700001200-worker-attempt-fix-r-312.md", "cargo workspace hygiene: delete stale target directories when a task closes to reclaim disk."),
+        ] {
+            fs::write(mem_a.join("archive").join(name), format!("{sfw_general}{body}\n")).unwrap();
+        }
+        let mem_b = bench_b.join(".ai").join("memory");
+        fs::create_dir_all(mem_b.join("archive")).unwrap();
+        fs::write(bench_b.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        fs::write(
+            mem_b.join("lessons.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\nsubject: adult scene pacing\n---\n# Lessons\n\nadult scene pacing for the ranch title: hold the beat two frames longer.\n",
+        )
+        .unwrap();
+        let sfw_restricted = "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\n";
+        for (name, body) in [
+            ("1700000700-worker-attempt-fix-r-307.md", "rose server discovers no gpu: nvml fails when user libraries mismatch the driver; align the library set."),
+            ("1700000800-worker-attempt-fix-r-308.md", "slint font switcher resets on restart: persist the choice in the ui settings json beside the config."),
+            ("1700000900-worker-attempt-fix-r-309.md", "wireplumber exits on a missing lua script: component scripts install under share, never under config."),
+            ("1700001000-worker-attempt-fix-r-310.md", "snapper cleanup frees nothing: two snapper configs exist; delete snapshots from the home config too."),
+        ] {
+            fs::write(mem_b.join("archive").join(name), format!("{sfw_restricted}{body}\n")).unwrap();
+        }
+        fs::write(
+            mem_b.join("archive").join("1700001100-worker-attempt-fix-r-311.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n# Attempt fix\n\nadult dialogue blip pitch: lower the blip oscillator for evening scenes.\n",
+        )
+        .unwrap();
+        Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: bench_a,
+            repo_b: bench_b,
+        }
+    }
+
+    fn benchmark_set() -> crate::lifecycle::BenchmarkSet {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("lifecycle_benchmark.json");
+        let text = fs::read_to_string(&path).unwrap();
+        crate::lifecycle::BenchmarkSet::from_json(&text).unwrap()
+    }
+
+    fn benchmark_run(srv: &mut McpServer) -> crate::lifecycle::BenchmarkResult {
+        let set = benchmark_set();
+        crate::lifecycle::run_benchmark(&set, |query, all| {
+            let mut args = serde_json::json!({"query": query, "limit": 50});
+            if all {
+                args["clearance"] = serde_json::json!("all");
+            }
+            let resp = call(srv, "lessons_search", args);
+            assert!(!is_error(&resp), "benchmark search failed: {}", result_text(&resp));
+            resp["result"]["structuredContent"]["matches"]
+                .as_array()
+                .map(|ms| {
+                    ms.iter()
+                        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// B-0 baseline: precision of the pre-lifecycle serving path on
+    /// the frozen set, measured (not asserted into existence). The
+    /// recorded baseline lives in BUILD.md; acceptance gate 6 is
+    /// "no regression when tiering is enabled", checked by
+    /// `lifecycle_benchmark_no_regression` from B-3 on.
+    #[test]
+    fn lifecycle_benchmark_baseline() {
+        let fx = benchmark_fixture();
+        let mut srv = server(&fx);
+        let result = benchmark_run(&mut srv);
+        assert!(
+            result.leak_failures.is_empty(),
+            "leak queries returned results: {:?}",
+            result.leak_failures
+        );
+        // Measured baseline (BUILD.md, B-0): mean precision@10 of
+        // the frozen set on this corpus. The cargo query returns
+        // one judged-irrelevant distractor by construction, so the
+        // honest baseline is below 1.0.
+        assert!(
+            result.mean_precision_at_10 > 0.90,
+            "baseline precision@10 {}",
+            result.mean_precision_at_10
+        );
+        assert!(result.mean_precision_at_5 >= result.mean_precision_at_10 - 0.34);
         let _ = fs::remove_dir_all(&fx.base);
     }
 

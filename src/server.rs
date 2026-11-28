@@ -2279,6 +2279,7 @@ impl McpServer {
             "containment_holds": holds,
             "hot_count": hot,
             "hot_cap": self.policy.lifecycle_thresholds.hot_cap,
+            "metrics": crate::lifecycle::lifecycle_metrics(&self.index, now_epoch()).to_json(),
             "regret_alerts": crate::lifecycle::detect_regret_alerts(&self.index),
             "thresholds": self.policy.lifecycle_thresholds.summary(),
             "tombstones": tombstones,
@@ -2353,7 +2354,7 @@ impl McpServer {
                 }
             }
             // Persist this batch for the next batch's carry-over.
-            let report = generate_batch(
+            let mut report = generate_batch(
                 &self.index,
                 &self.policy.lifecycle_thresholds,
                 now,
@@ -2361,6 +2362,12 @@ impl McpServer {
                 &cadence,
                 carried,
             );
+            let metrics = crate::lifecycle::lifecycle_metrics(&self.index, now);
+            for w in metrics.warnings(&self.policy.lifecycle_thresholds) {
+                if !report.warnings.contains(&w) {
+                    report.warnings.push(w);
+                }
+            }
             let path = dir.join(format!("lifecycle-batch-{batch_id}.json"));
             if std::fs::write(&path, report.to_json().to_string()).is_ok() {
                 persisted = true;
@@ -2372,7 +2379,7 @@ impl McpServer {
                 persisted,
             ));
         }
-        let report = generate_batch(
+        let mut report = generate_batch(
             &self.index,
             &self.policy.lifecycle_thresholds,
             now,
@@ -2380,6 +2387,12 @@ impl McpServer {
             &cadence,
             carried,
         );
+        let metrics = crate::lifecycle::lifecycle_metrics(&self.index, now);
+        for w in metrics.warnings(&self.policy.lifecycle_thresholds) {
+            if !report.warnings.contains(&w) {
+                report.warnings.push(w);
+            }
+        }
         Ok(batch_response(&self.index, clearance, report, persisted))
     }
 
@@ -6415,6 +6428,152 @@ evidence: cap control fixture
             .unwrap()
             .clone();
         assert_eq!(alerts[0]["reviewed"], true, "{st}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- B-7: metrics + governor ------------------------------------------
+
+    #[test]
+    fn lifecycle_metrics_from_ledger_history() {
+        let base = tmp_root("metrics");
+        let repo = base.join("repo_m");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(
+            mem.join("archive").join("1700000000-worker-attempt-fix-r-901.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nmetrics fixture body.\n",
+        )
+        .unwrap();
+        let uid = "repo_m:.ai/memory/archive/1700000000-worker-attempt-fix-r-901.md";
+        let ev = |id: &str, from: Option<&str>, to: &str, reason: &str, at: &str| {
+            let e = crate::lifecycle::LifecycleEvent {
+                event_id: id.to_string(),
+                lesson_uid: uid.to_string(),
+                content_hash: "a".repeat(64),
+                from_state: from.map(|f| f.to_string()),
+                to_state: to.to_string(),
+                reason_code: reason.to_string(),
+                signal_snapshot: serde_json::json!({}),
+                evidence: vec!["fixture".to_string()],
+                successor_uid: None,
+                target_artefact: None,
+                severity: Some("S2".to_string()),
+                origin_lane: "general".to_string(),
+                content_label: "sfw".to_string(),
+                proposed_by: "signal-engine".to_string(),
+                decided_by: "pax".to_string(),
+                decided_at: at.to_string(),
+                note: String::new(),
+                flag: None,
+                flag_action: None,
+                deletion_class: None,
+                deletion_approval: false,
+                batch_id: None,
+                tombstone: None,
+            };
+            serde_json::to_string(&e).unwrap()
+        };
+        let ledger = [
+            ev("m1", None, "active", "genesis", "2024-01-01T00:00:00Z"),
+            ev("m2", Some("active"), "promotion_candidate", "thresholds_met", "2024-02-01T00:00:00Z"),
+            ev("m3", Some("promotion_candidate"), "promoted", "artefact_live", "2024-03-01T00:00:00Z"),
+            ev("m4", Some("promoted"), "active", "artefact_retired", "2024-05-01T00:00:00Z"),
+            ev("m5", Some("active"), "relegated_cold", "uncorroborated", "2024-06-01T00:00:00Z"),
+            ev("m6", Some("relegated_cold"), "active", "resurrect", "2025-06-01T00:00:00Z"),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(mem.join("lifecycle.jsonl"), ledger).unwrap();
+        let fx = Fixture {
+            ideas: base.join("IDEAS.md"),
+            base: base.clone(),
+            repo_a: repo,
+            repo_b: base.join("repo_none"),
+        };
+        fs::create_dir_all(&fx.repo_b).unwrap();
+        let srv = server(&fx);
+        let m = crate::lifecycle::lifecycle_metrics(&srv.index, now_epoch());
+        assert_eq!(m.promotions, 1);
+        assert_eq!(m.promotion_rollbacks, 1);
+        assert_eq!(m.promotion_rollback_rate, 1.0);
+        assert_eq!(m.resurrections, 1);
+        assert_eq!(m.resurrection_mean_dwell_days, 365.0);
+        assert_eq!(m.deletions, 0);
+        assert_eq!(m.hot_count, 1);
+        assert_eq!(m.benchmark_precision_at_10_baseline, 0.9697);
+        // The state tool surfaces the same metrics.
+        let mut srv = srv;
+        let st = call(
+            &mut srv,
+            "lifecycle_state",
+            serde_json::json!({"clearance": "all"}),
+        );
+        assert_eq!(st["result"]["structuredContent"]["metrics"]["promotions"], 1);
+        assert_eq!(st["result"]["structuredContent"]["metrics"]["resurrections"], 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_batch_governor_warnings_on_regret() {
+        let (fx, uid_d, uid_s) = deletion_fixture();
+        let mem = fx.repo_a.join(".ai").join("memory");
+        seed_approval(&mem, &uid_d, "duplicate_contained", "lc-q3-2026", "2026-08-01T00:00:00Z");
+        seed_approval(&mem, &uid_d, "duplicate_contained", "lc-q4-2026", "2026-11-01T00:00:00Z");
+        let mut srv = server(&fx);
+        let hash = srv
+            .index
+            .lessons
+            .iter()
+            .find(|l| l.uid == uid_d)
+            .unwrap()
+            .content_hash
+            .clone();
+        let out = call(
+            &mut srv,
+            "lifecycle_decide",
+            serde_json::json!({"repo": "repo_d", "lesson_uid": uid_d, "decided_by": "owner",
+                "content_hash": hash, "reason_code": "duplicate_contained", "to_state": "deleted",
+                "deletion_class": "duplicate_contained", "successor_uid": uid_s,
+                "replacement_pointer": uid_s, "summary": "contained in the retained successor"}),
+        );
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let stamp = LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "fixture".to_string(),
+        };
+        let mut ev = crate::roadmap::AttemptEvent::new("R-803", "fail", "worker", &stamp);
+        ev.signature = "sig-del".to_string();
+        ev.ts = "2026-12-01T00:00:00Z".to_string();
+        let attempts_path = mem.join("attempts.jsonl");
+        let mut text = fs::read_to_string(&attempts_path).unwrap();
+        text.push_str(&(crate::roadmap::attempt_to_json(&ev) + "\n"));
+        fs::write(&attempts_path, text).unwrap();
+        let mut srv2 = server(&fx);
+        let out = call(
+            &mut srv2,
+            "lifecycle_batch",
+            serde_json::json!({"batch_id": "lc-gov", "cadence": "quarterly"}),
+        );
+        let warnings = out["result"]["structuredContent"]["batch"]["warnings"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("deletion-regret")),
+            "governor must surface the regret pause: {warnings:?}"
+        );
+        let st = call(
+            &mut srv2,
+            "lifecycle_state",
+            serde_json::json!({"clearance": "all"}),
+        );
+        assert_eq!(
+            st["result"]["structuredContent"]["metrics"]["deletion_regret_rate"],
+            1.0
+        );
         let _ = fs::remove_dir_all(&fx.base);
     }
 

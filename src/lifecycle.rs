@@ -2619,3 +2619,194 @@ pub fn detect_regret_alerts(index: &FleetIndex) -> Vec<RegretAlert> {
 pub fn deletions_paused(index: &FleetIndex) -> bool {
     detect_regret_alerts(index).iter().any(|a| !a.reviewed)
 }
+
+// ---------------------------------------------------------------------------
+// Metrics + governor reporting (SPEC §7.3/§7.4)
+// ---------------------------------------------------------------------------
+
+/// Fleet lifecycle metrics, computed from the ledgers and the
+/// projection (§7.3). Every number here is an input to the
+/// quarterly threshold sweep — evidence for threshold changes,
+/// never a threshold change itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LifecycleMetrics {
+    /// Lessons currently hot (active + promotion_candidate).
+    pub hot_count: usize,
+    /// Genesis markings in the last 90 days (hot-store inflow).
+    pub hot_inflow_90d: usize,
+    /// Total promotions in ledger history.
+    pub promotions: usize,
+    /// Promotions later demoted (promoted -> active).
+    pub promotion_rollbacks: usize,
+    /// Rollbacks / promotions (0 when no promotions).
+    pub promotion_rollback_rate: f64,
+    /// Resurrections (relegated_cold -> active) in history.
+    pub resurrections: usize,
+    /// Mean cold dwell before resurrection, days (0 when none).
+    pub resurrection_mean_dwell_days: f64,
+    /// Total deletions in history.
+    pub deletions: usize,
+    /// Tombstones with at least one regret recurrence.
+    pub regret_tombstones: usize,
+    /// Unreviewed regret alerts (pause (a)/(b) deletions).
+    pub regret_alerts_unreviewed: usize,
+    /// Regret tombstones / deletions (0 when no deletions).
+    pub deletion_regret_rate: f64,
+    /// Lessons currently disputed.
+    pub disputed: usize,
+    /// Lessons currently under containment hold.
+    pub containment_holds: usize,
+    /// Frozen retrieval-benchmark baseline (B-0 measurement,
+    /// tests/lifecycle_benchmark.json v1) and its kill floor
+    /// (§7.4): recorded constants, re-measured by the benchmark
+    /// test, never asserted by this code.
+    pub benchmark_precision_at_10_baseline: f64,
+    /// §7.4 kill floor for precision@10.
+    pub benchmark_precision_at_10_floor: f64,
+}
+
+/// The B-0 frozen-benchmark baseline, precision@10.
+pub const BENCHMARK_PRECISION_AT_10_BASELINE: f64 = 0.9697;
+/// The §7.4 kill floor for precision@10.
+pub const BENCHMARK_PRECISION_AT_10_FLOOR: f64 = 0.90;
+
+/// Compute the §7.3 metrics from the fleet index.
+pub fn lifecycle_metrics(index: &FleetIndex, now_epoch: i64) -> LifecycleMetrics {
+    let mut promotions = 0usize;
+    let mut rollbacks = 0usize;
+    let mut resurrections = 0usize;
+    let mut resurrection_dwell_days: Vec<i64> = Vec::new();
+    let mut deletions = 0usize;
+    let mut inflow = 0usize;
+    // Per-lesson event walk (ledger order per repo is preserved
+    // in the concatenated stream for same-repo sequences).
+    let mut cold_since: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    for (_, e) in &index.lifecycle.events {
+        if e.deletion_approval {
+            continue;
+        }
+        match e.reason_code.as_str() {
+            "genesis" => {
+                if now_epoch - e.decided_epoch() <= 90 * 86_400 {
+                    inflow += 1;
+                }
+            }
+            _ => {}
+        }
+        match (e.from_state.as_deref(), e.to_state.as_str()) {
+            (_, "promoted") => promotions += 1,
+            (Some("promoted"), "active") => rollbacks += 1,
+            (Some("relegated_cold"), "active") => {
+                resurrections += 1;
+                if let Some(since) = cold_since.get(&e.lesson_uid) {
+                    resurrection_dwell_days.push((e.decided_epoch() - since) / 86_400);
+                }
+            }
+            (_, "deleted") => deletions += 1,
+            _ => {}
+        }
+        if e.to_state == "relegated_cold" {
+            cold_since.insert(e.lesson_uid.clone(), e.decided_epoch());
+        }
+    }
+    let alerts = detect_regret_alerts(index);
+    let regret_tombstones = alerts
+        .iter()
+        .map(|a| a.tombstone_uid.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let unreviewed = alerts.iter().filter(|a| !a.reviewed).count();
+    let hot_count = index
+        .lifecycle
+        .by_uid
+        .values()
+        .filter(|lc| {
+            matches!(
+                lc.state,
+                LifecycleState::Active | LifecycleState::PromotionCandidate
+            )
+        })
+        .count();
+    LifecycleMetrics {
+        hot_count,
+        hot_inflow_90d: inflow,
+        promotions,
+        promotion_rollbacks: rollbacks,
+        promotion_rollback_rate: if promotions > 0 {
+            rollbacks as f64 / promotions as f64
+        } else {
+            0.0
+        },
+        resurrections,
+        resurrection_mean_dwell_days: if resurrection_dwell_days.is_empty() {
+            0.0
+        } else {
+            resurrection_dwell_days.iter().sum::<i64>() as f64
+                / resurrection_dwell_days.len() as f64
+        },
+        deletions,
+        regret_tombstones,
+        regret_alerts_unreviewed: unreviewed,
+        deletion_regret_rate: if deletions > 0 {
+            regret_tombstones as f64 / deletions as f64
+        } else {
+            0.0
+        },
+        disputed: index
+            .lifecycle
+            .by_uid
+            .values()
+            .filter(|lc| lc.disputed)
+            .count(),
+        containment_holds: index
+            .lifecycle
+            .by_uid
+            .values()
+            .filter(|lc| lc.containment_hold)
+            .count(),
+        benchmark_precision_at_10_baseline: BENCHMARK_PRECISION_AT_10_BASELINE,
+        benchmark_precision_at_10_floor: BENCHMARK_PRECISION_AT_10_FLOOR,
+    }
+}
+
+impl LifecycleMetrics {
+    /// §7.4 kill-criterion / governor warnings derived from the
+    /// metrics, for the batch header.
+    pub fn warnings(&self, th: &ThresholdSet) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.hot_count > th.hot_cap {
+            out.push(format!(
+                "governor: hot corpus {} exceeds the cap {} — the cap is a proposal trigger, not an action: this batch's relegation proposals are the remedy; retrieval precision@10 floor is {:.2} (frozen baseline {:.4})",
+                self.hot_count,
+                th.hot_cap,
+                self.benchmark_precision_at_10_floor,
+                self.benchmark_precision_at_10_baseline
+            ));
+        }
+        if self.regret_alerts_unreviewed > 0 {
+            out.push(format!(
+                "kill-criterion watch: {} unreviewed deletion-regret alert(s) — class (a)/(b) deletions are paused until Owner review (§6.6)",
+                self.regret_alerts_unreviewed
+            ));
+        }
+        if self.promotions >= 4 && self.promotion_rollback_rate > 0.5 {
+            out.push(format!(
+                "kill-criterion watch: promotion rollback rate {:.2} over {} promotions — candidacy thresholds are admitting lessons that do not stay promoted; sweep input (§7.3)",
+                self.promotion_rollback_rate, self.promotions
+            ));
+        }
+        if self.disputed > 0 {
+            out.push(format!(
+                "{} lesson(s) disputed — frozen until their ledger conflicts resolve",
+                self.disputed
+            ));
+        }
+        out
+    }
+
+    /// JSON shape for tool output.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}

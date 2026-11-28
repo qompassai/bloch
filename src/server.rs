@@ -259,6 +259,9 @@ pub struct MemoryEntry {
 /// One indexed lesson (lessons.md section or an attempt-fix record).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LessonEntry {
+    /// Lifecycle content hash (SPEC bloch-lifecycle §1.1):
+    /// SHA-256 over the normalised text + birth-label fields.
+    pub content_hash: String,
     /// Label stamp.
     pub label: LabelStamp,
     /// Owning repo name.
@@ -273,6 +276,8 @@ pub struct LessonEntry {
     pub task: Option<String>,
     /// Lesson text (bounded).
     pub text: String,
+    /// Deterministic lifecycle lesson UID (§1.1).
+    pub uid: String,
 }
 
 /// Per-section tracker counts from CHECKLIST.md.
@@ -389,6 +394,10 @@ pub struct FleetIndex {
     pub ideas: Vec<IdeaEntry>,
     /// Indexed lessons.
     pub lessons: Vec<LessonEntry>,
+    /// Lesson lifecycle projection (SPEC bloch-lifecycle §5.1):
+    /// states, flags, and tombstones derived from the per-repo
+    /// lifecycle ledgers at build time.
+    pub lifecycle: crate::lifecycle::LifecycleIndex,
     /// Derived lineage edges over lessons + outcomes.
     pub lineage: LineageIndex,
     /// Outcome records from the configured store (empty when no
@@ -558,6 +567,9 @@ impl FleetIndex {
         let mut repos: Vec<FleetRepo> = Vec::new();
         let mut entries: Vec<MemoryEntry> = Vec::new();
         let mut lessons: Vec<LessonEntry> = Vec::new();
+        let mut ledger_inputs: Vec<(String, Vec<crate::lifecycle::LifecycleEvent>)> = Vec::new();
+        let mut uid_ordinals: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
         // (repo, task, signature, content label) of fail events, the
         // evidence for lesson→derived_from→signature edges.
         let mut attempt_fails: Vec<(String, String, String, ContentLabel)> = Vec::new();
@@ -620,7 +632,14 @@ impl FleetIndex {
             let lessons_rel = ".ai/memory/lessons.md".to_string();
             for e in &repo_entries {
                 if e.rel == lessons_rel {
+                    let ordinal = {
+                        let key = (name.clone(), e.rel.clone());
+                        let n = uid_ordinals.get(&key).copied().unwrap_or(0);
+                        uid_ordinals.insert(key, n + 1);
+                        n
+                    };
                     lessons.push(LessonEntry {
+                        content_hash: crate::lifecycle::content_hash(&e.text, &e.label),
                         label: e.label.clone(),
                         repo: name.clone(),
                         scope: e.scope,
@@ -628,6 +647,13 @@ impl FleetIndex {
                         subject: e.subject.clone(),
                         task: None,
                         text: e.text.clone(),
+                        uid: crate::lifecycle::lesson_uid(
+                            &name,
+                            &e.rel,
+                            &e.subject,
+                            None,
+                            ordinal,
+                        ),
                     });
                 } else if e.rel.contains("attempt-fix") {
                     let task = e
@@ -641,13 +667,21 @@ impl FleetIndex {
                         e.subject.clone()
                     };
                     lessons.push(LessonEntry {
+                        content_hash: crate::lifecycle::content_hash(&e.text, &e.label),
                         label: e.label.clone(),
                         repo: name.clone(),
                         scope: e.scope,
                         source: e.rel.clone(),
-                        subject,
-                        task,
+                        subject: subject.clone(),
+                        task: task.clone(),
                         text: e.text.clone(),
+                        uid: crate::lifecycle::lesson_uid(
+                            &name,
+                            &e.rel,
+                            &subject,
+                            task.as_deref(),
+                            0,
+                        ),
                     });
                 }
             }
@@ -670,6 +704,14 @@ impl FleetIndex {
                 phases: st.phases.clone(),
                 total: st.total,
             });
+
+            // Lifecycle ledger for this repo (SPEC bloch-lifecycle
+            // §1.2): an invalid line fails the build closed, exactly
+            // as a corrupt outcome store does.
+            let ledger = crate::lifecycle::read_ledger(&root).map_err(|e| {
+                crate::BlochError::GitFailed(format!("lifecycle ledger unreadable: {e}"))
+            })?;
+            ledger_inputs.push((name.clone(), ledger));
 
             // Fail events for this repo (lineage edge evidence).
             for ev in read_attempts(&root) {
@@ -751,10 +793,20 @@ impl FleetIndex {
             }
         }
 
+        // Lifecycle projection (§1.2/§5.1): a pure function of the
+        // lesson files plus the ledgers, so a rebuild over the same
+        // files yields the identical projection.
+        let lesson_keys: Vec<(String, String, String)> = lessons
+            .iter()
+            .map(|l| (l.uid.clone(), l.content_hash.clone(), l.source.clone()))
+            .collect();
+        let lifecycle = crate::lifecycle::project_lifecycle(&lesson_keys, &ledger_inputs);
+
         Ok(FleetIndex {
             entries,
             ideas,
             lessons,
+            lifecycle,
             lineage: LineageIndex {
                 lesson_signatures,
                 lesson_tasks,
@@ -2543,6 +2595,156 @@ mod tests {
         );
         assert!(result.mean_precision_at_5 >= result.mean_precision_at_10 - 0.34);
         let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- lifecycle projection (SPEC bloch-lifecycle B-1) --------------
+
+    fn lc_event(
+        id: &str,
+        uid: &str,
+        from: Option<&str>,
+        to: &str,
+        reason: &str,
+        decided_at: &str,
+    ) -> String {
+        let ev = crate::lifecycle::LifecycleEvent {
+            event_id: id.to_string(),
+            lesson_uid: uid.to_string(),
+            content_hash: "a".repeat(64),
+            from_state: from.map(|f| f.to_string()),
+            to_state: to.to_string(),
+            reason_code: reason.to_string(),
+            signal_snapshot: serde_json::json!({}),
+            evidence: vec!["fixture".to_string()],
+            successor_uid: None,
+            target_artefact: None,
+            severity: None,
+            origin_lane: "general".to_string(),
+            content_label: "sfw".to_string(),
+            proposed_by: "signal-engine".to_string(),
+            decided_by: "pax".to_string(),
+            decided_at: decided_at.to_string(),
+            note: String::new(),
+            flag: None,
+            flag_action: None,
+            deletion_class: None,
+            deletion_approval: false,
+            batch_id: None,
+            tombstone: None,
+        };
+        serde_json::to_string(&ev).unwrap()
+    }
+
+    /// repo_lc: a lessons.md lesson (genesis-marked, S2) and an
+    /// archive attempt-fix lesson (relegated, then a conflicting
+    /// event that must freeze it as disputed in its last valid
+    /// state).
+    fn lifecycle_fixture() -> Fixture {
+        let base = tmp_root("lifecycle");
+        let repo_lc = base.join("repo_lc");
+        let repo_empty = base.join("repo_empty");
+        fs::create_dir_all(&repo_empty).unwrap();
+        let mem = repo_lc.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(
+            mem.join("lessons.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\nsubject: ledger lesson\n---\n# Lessons\n\nthe ledger lesson body.\n",
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("1700002000-worker-attempt-fix-r-401.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: fixture\n---\n# Attempt fix\n\nthe cold lesson body.\n",
+        )
+        .unwrap();
+        let lessons_uid = "repo_lc:.ai/memory/lessons.md#ledger-lesson";
+        let cold_uid = "repo_lc:.ai/memory/archive/1700002000-worker-attempt-fix-r-401.md";
+        let mut genesis = serde_json::from_str::<crate::lifecycle::LifecycleEvent>(
+            &lc_event("lc-1", lessons_uid, None, "active", "genesis", "2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        genesis.severity = Some("S2".to_string());
+        let lines = [
+            serde_json::to_string(&genesis).unwrap(),
+            lc_event("lc-2", cold_uid, Some("active"), "relegated_cold", "uncorroborated", "2026-06-01T00:00:00Z"),
+            // Conflict: claims from_state active, but the lesson is
+            // relegated_cold by then -> disputed, state frozen.
+            lc_event("lc-3", cold_uid, Some("active"), "promotion_candidate", "thresholds_met", "2026-06-02T00:00:00Z"),
+        ];
+        fs::write(mem.join("lifecycle.jsonl"), lines.join("\n") + "\n").unwrap();
+        Fixture {
+            ideas: base.join("IDEAS.md"),
+            base,
+            repo_a: repo_lc,
+            repo_b: repo_empty,
+        }
+    }
+
+    #[test]
+    fn lifecycle_projection_applies_ledger() {
+        let fx = lifecycle_fixture();
+        let srv = server(&fx);
+        let lc = &srv.index.lifecycle;
+        let hot = &lc.by_uid["repo_lc:.ai/memory/lessons.md#ledger-lesson"];
+        assert_eq!(hot.state, crate::lifecycle::LifecycleState::Active);
+        assert_eq!(hot.severity, Some(crate::lifecycle::Severity::S2));
+        assert_eq!(
+            hot.active_since_epoch,
+            crate::roadmap::parse_iso8601_utc("2026-01-01T00:00:00Z")
+        );
+        let cold =
+            &lc.by_uid["repo_lc:.ai/memory/archive/1700002000-worker-attempt-fix-r-401.md"];
+        assert_eq!(cold.state, crate::lifecycle::LifecycleState::RelegatedCold);
+        assert!(cold.disputed, "conflicting event must freeze the lesson");
+        assert_eq!(lc.disputed_uids.len(), 1);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lifecycle_projection_rebuild_identical() {
+        let fx = lifecycle_fixture();
+        let mut srv = server(&fx);
+        let before = srv.index.lifecycle.clone();
+        let uids_before: Vec<String> =
+            srv.index.lessons.iter().map(|l| l.uid.clone()).collect();
+        srv.rebuild().unwrap();
+        assert_eq!(srv.index.lifecycle, before, "rebuild must not change the projection");
+        let uids_after: Vec<String> =
+            srv.index.lessons.iter().map(|l| l.uid.clone()).collect();
+        assert_eq!(uids_before, uids_after, "lesson UIDs must be deterministic");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn lifecycle_corrupt_ledger_fails_build_closed() {
+        let base = tmp_root("lifecycle-corrupt");
+        let repo = base.join("repo_bad");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(mem.join("lifecycle.jsonl"), "{not json}\n").unwrap();
+        let built = McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: None,
+            roots: vec![repo],
+        });
+        assert!(built.is_err(), "a corrupt lifecycle ledger must fail the build closed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lifecycle_content_hash_binds_version() {
+        let stamp = crate::roadmap::LabelStamp {
+            origin_lane: Lane::General,
+            content_label: ContentLabel::Sfw,
+            evidence: "fixture".to_string(),
+        };
+        let h1 = crate::lifecycle::content_hash("body one\n", &stamp);
+        let h2 = crate::lifecycle::content_hash("body two\n", &stamp);
+        assert_ne!(h1, h2, "a material text change must change the hash");
+        let h3 = crate::lifecycle::content_hash("body one \n", &stamp);
+        assert_eq!(h1, h3, "trailing-space reflow must not change the hash");
     }
 
     // --- lineage (spike round 2) -------------------------------------

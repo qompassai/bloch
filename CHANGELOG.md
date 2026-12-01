@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-30
+
+### Added
+- New MCP tool `lessons_lineage` (tool surface 13 -> 14): derived-lineage traversal over lessons and outcomes, with per-hop lane-law clearance.
+- Optional `task` field on outcome records (roadmap task id, validated at intake; absent means unjoined, never inferred).
+- 63 SFW rig lessons promoted into the fleet memory lessons surface (M-5).
+
+### Changed
+- `ENTRY_TEXT_MAX` raised 64_000 -> 1_000_000: file tails were unsearchable.
+
 ## [1.0.4] - 2026-11-20
 
 ### Added

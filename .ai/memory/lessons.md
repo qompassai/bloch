@@ -7241,3 +7241,1317 @@ origin_lane: qompassai (lumen) · content_label: sfw
 ---
 
 Provenance: rig-lessons ledger entry L-152 at ledger line 4183 (`~/workspace/rig-lessons-20261127/LESSONS.md`, post-census follow-on to mapping M-5, 2026-12-01). origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-75 (ledger line 2427) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-75
+Ledger line: 2427
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Three medium-selection rules for staged two-figure contact scenes.
+(1) A shader/plate composite can make every mechanical term of a
+contact law exact (zero lock residual; a planted temporal lag
+recovered at its planted value) and still fail the contact *read*,
+because a pasted plate brings hard edges and a foreign background
+to the contact patch. Mechanics ≠ read: contact across a plate
+boundary is cured by staging inside one plate, with shaders as
+secondary channels only. Shader drivers must be calibrated against
+the measured folded profile, not the authored profile — folding
+amplifies displacement non-linearly — and a secondary channel
+placed in a region that must stay quiet breaks that quiet unless
+the region is its own plate. (2) Voxelisation: check cell size
+against the contact tolerance class before anything else — at the
+tested grid the cell (13.2 mm) exceeded the entire interpenetration
+tolerance class (≤5.46 mm), a resolvable grid was ~2.4 GB per field
+per body, and identity was already unreadable at that resolution.
+Contact and identity fail independently; no single cure exists.
+(3) Gaussian splats: the binding constraint can be input, not
+compute — a valid run needs a calibrated multi-view set (≥20 posed
+views class) per subject; with zero such sets held there is no
+valid training input, and a static splat representation
+additionally needs a deformable variant for any cyclic scene.
+Price the input-render step first in any splat proposal.
+
+---
+
+Provenance: rig-lessons ledger entry L-75 at ledger line 2427 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-76 (ledger line 2467) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-76
+Ledger line: 2467
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+At delivery scales where the quantum is a large fraction of the
+signal amplitude, author the motion profile directly in delivery
+units. A pulsed profile authored as float positions at 2 px
+amplitude quantised to 3 distinct integer positions, one folded
+step measured exactly 0.0, and the pulse — the profile's central
+signature — did not exist in the delivered pixels although it
+existed in the authoring parameters. Cure: author cycle positions
+directly as an integer-pixel table (measured example: table
+[0,1,3,2,1] px, steps [1,2,1,1,1], peak step in the 20–40% step
+matching the target attack within one-frame quantisation), and
+derive every secondary channel from that table. Verified after the
+cure: folded peak 1.40× against a 1.43× target, cycle period in
+band, contact drift 0 px. Corollaries: (1) attack-placement
+resolution at 5 frames/cycle is ±20% of cycle — a module at that
+register cannot claim finer; (2) a target lag that is an exact
+whole number of frames at the delivery rate is the one number the
+medium hits with zero error; (3) a head-motion instrument band
+counts face-state pixel swaps as head motion — at this scale,
+"head quiet, face loud" requires the head position locked outright,
+not a reduced sway factor, if the band number is to be claimed.
+General form: the folded/delivered measure is the only witness;
+authoring parameters are not evidence of delivered motion.
+
+---
+
+Provenance: rig-lessons ledger entry L-76 at ledger line 2467 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-74-post2 (ledger line 2531) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-74-post2
+Ledger line: 2531
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Duplicating an armature + skinned mesh in Blender leaves the
+duplicate mesh's Armature modifier pointing at the ORIGINAL
+armature object: the second body deforms by the first skeleton's
+pose, and posing its own armature moves its evaluated vertices by
+0.000 mm (measured; a +30° spine pose on the duplicate).
+Retargeting the modifier to the duplicate armature restores
+deformation (356.6 mm max displacement under the same pose).
+Compounding mechanism: binders that resolve armatures by
+first-match or by name pose the first armature with both actors'
+channels when two rigs carry identical object and bone names
+(measured 54/54 identical). Vertex groups are NOT implicated: they
+travel per-mesh and deform correctly once the modifier target is
+right. Proven route for multi-actor binds: independent GLB imports
+per actor + per-actor explicit armature references in the binder
+(partner channels under a namespaced prefix); the
+duplicate-in-scene route is retired, not fixed.
+
+---
+
+Provenance: rig-lessons ledger entry L-74-post2 at ledger line 2531 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-78 (ledger line 2541) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-78
+Ledger line: 2541
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Held-cel / image-chain grammar, measured properties. (1) Timing
+lives wholly in the per-cel exposure table, so a scene can be
+authored to a target tempo class exactly (measured cycle 0.45 s in
+a 0.33–0.57 s band; hold fraction 5.6%). (2) A pulsed profile
+survives only as N samples for an N-cel chain: an authored plate-
+step profile of 0.60×→1.50× realised 0.79×→1.19× under a full-frame
+instrument, and the measured attack landed on the wrap step because
+face-variant swaps out-diff the driver steps — report the authored
+table beside the realised profile in any verdict pack. (3) Contact
+lock is this grammar's outright win: rotation about a pivot pinned
+at the contact point is exact by construction (zero drift, any loop
+length; verified by a planted +8 px broken-contact control, ROI
+diff 38.53 vs a 0.0 floor). (4) Lag is the symmetric loss: it is
+expressible only in whole cels (~75 ms quantum at these exposures),
+so a ~167 ms trailing class is not representable — 1 cel
+undershoots, 2 cels re-reads as a beat. (5) Register frames invert
+hold economics entirely (hold fraction 1.00 in the measured
+register module); that inversion is the grammar working as
+designed — a pack must state it, not average it away. (6)
+Script-painted face overlays (lid bands, sclera fields, blush) fail
+as expression art at judging size even when mechanism and phasing
+are correct; conversely, the grammar's longest-hold slot is exactly
+where a swapped-in expression-variant face belongs, and the swap
+costs the grammar nothing.
+
+---
+
+Provenance: rig-lessons ledger entry L-78 at ledger line 2541 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-79 (ledger line 2574) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-79
+Ledger line: 2574
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Plate-loop closure and plate construction, three rules. (1) A
+frozen plate clip whose drive carries phrase nesting (amplitude
+modulation at a multiple of the action cycle) closes exactly only
+when the loop length is a whole multiple of BOTH periods: at a
+0.45 s cycle / 1.125 s phrase, a 2.7 s loop measured a max channel
+seam delta of 0.409 px (worst on the lagged channel); re-authoring
+at 2.25 s (5 cycles = 2 phrases) measured exactly 0.0 on every
+channel. Rule: loop = LCM(cycle, phrase) before freezing, not
+after. (2) Plates cut as figure∩rectangle seam visibly wherever the
+rectangle boundary crosses the figure, even feathered 7 px —
+motion-coupled binning wants silhouette-hugging cuts. (3) A face
+variant made by painting a flat skin-tone rectangle over the eye
+band and drawing new eyes on it reads at judging size as a censor
+bar, not an expression — face variants need drawn plates, not
+patched plates (the swap mechanism itself probe-verified clean:
+face-region |Δ| 25.0/18.4; faces mutually distinct 57.6).
+
+---
+
+Provenance: rig-lessons ledger entry L-79 at ledger line 2574 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry U-07 (ledger line 2807) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): U-07
+Ledger line: 2807
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Fluid-simulation / procedural-scene trial lessons (two engines
+compared). (1) Guarded optional-parameter sets are a silent-failure
+class in node APIs: a parameter accessed through the wrong handle
+type returns None, a guarded set silently no-ops, and the trial
+simulated against a 1.0 m collider instead of the specified 0.34 m,
+producing plausible counts and hashes while the flow was blocked by
+the invisible collider. Only a contact metric against a known-bad
+control plus first-hand stills exposed it. Rule: after building any
+procedural scene, assert the resulting geometry bounding boxes
+against spec — never trust parameter values. (2) Bake path is
+manifest data: one cache mode does not persist bake output (files
+appear only when frames are stepped) while another persists
+everything, and the two paths yield geometrically different,
+individually self-consistent surfaces for the same shot. Cache
+type, seed, solver identity/version, and the full parameter set
+belong in every shot manifest. (3) Geometry freeze ≠ file freeze,
+on both engines: rebakes reproduce surface geometry identically
+(ordered and sorted per-frame hashes equal) while cache file bytes
+differ — artefact-level freeze (ship the cache files bit-frozen; a
+rebake is a new artefact) is the strongest honest determinism rule.
+(4) A contact metric needs a known-bad control: surface vertices
+within a fixed radius of the animated obstacle's centre, run on a
+known-bad cache (reads 0), is a cheap mechanical aiming/deflection
+gate for any future fluid shot. (5) A limited licence tier may
+refuse a interchange export (Alembic) — the fallback path is
+geometry sequences, and the receiving importer may keep the source
+axis convention verbatim: the frame conversion is a manual vertex
+swap verified by a centroid assert.
+
+---
+
+Provenance: rig-lessons ledger entry U-07 at ledger line 2807 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-153 (ledger line 4193) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-153
+Ledger line: 4193
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Two canon-fill rules. (1) Where a character's own admitted artefact
+carries a material value, the MEASURED read from that artefact is
+the fill, and a cast-wide derived relation (a value computed from
+another slot by a relation + scale chain) is recorded as the unused
+alternative; the relation serves only subjects whose artefacts
+don't carry the value. In the measured case the derived and read
+values diverged on every channel (derived lighter/less saturated
+than the artefact's own materials) — a derived relation is a
+starting point, not a substitute for the subject's own materials.
+(2) A census gap is a fact about the surface actually read: a
+channel was reported missing for a subject because the census read
+a merged base panel surface, while the subject's own spec declared
+the channel. When surfaces disagree, name the surface (path + hash)
+in the verdict, or the gap gets charged to the subject. General
+form: pin every census claim to the artefact actually read,
+especially when a "richest surface" substitution swaps one artefact
+for another.
+
+---
+
+Provenance: rig-lessons ledger entry L-153 at ledger line 4193 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-154 (ledger line 4203) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-154
+Ledger line: 4203
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Derive missing face-panel keys from the panel's own algebra,
+measured on the artefact of record; never transport fields across
+authoring lineages. Measured basis: both the field-authored base
+panel and the template panels are exact low-rank field algebras,
+and missing keys are recoverable as sparse relations over a
+subject's OWN stored deltas with coefficients measured on the base
+artefact (viseme ladders are exact per-carrier gains — e.g. 0.62 /
+0.75 / 0.80 by carrier, not a blanket figure carried in a spec;
+one paired key = 1.22 × its sibling; a gaze key = a uniform slide
+of a vert set at 1.375 × its reference travel; two pupil keys are
+exact planar linear maps about the pupil centre, residual max
+0.000 mm; two expression keys have exact 3-atom sparse recipes,
+rms 0.0000 mm). Verify the algebra on the target panel's existing
+keys before use (half/exact-restriction/negation relations all
+verified at rms ≤ 0.0001 mm). The two transport methods FAIL on
+measurement: world-space surface transfer of base deltas onto a
+target mesh reconstructs its existing keys at error RMS ≈ their
+travel, and region-normalised field-shape resampling is no better —
+panels from a different authoring lineage are not transported
+fields. Full-panel least-squares "recipes" are non-unique garbage
+(cancellation weights ±500) because the space is low-rank; only
+sparse structured relations are meaningful. Two baked composite
+expression keys have NO exact panel-algebra realisation (sparse
+matching and recorded decompositions both miss); the honest
+construction is the recorded decomposition's atom set with
+coefficients re-derived by least squares on the artefact, with the
+achieved fidelity (rms 0.36 / 0.45 mm in the measured cases) named
+in the record.
+
+---
+
+Provenance: rig-lessons ledger entry L-154 at ledger line 4203 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-155 (ledger line 4213) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-155
+Ledger line: 4213
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Three rig-measurement traps. (1) Measure shape keys against the
+Basis key block, never raw mesh positions: a measured pin's raw
+vertex positions diverged from its Basis shape-key data on 26,576
+verts (max 38.1 mm), so deltas computed against raw positions
+report a phantom whole-body 38 mm offset on EVERY key — the rig is
+fine (it evaluates from the Basis key); the instrument was wrong.
+(2) Land GLB-native rigs by binary append, not re-export: a Blender
+GLB re-export of a GLB-native rig splits seam verts (measured
+13,915 → 14,541 rows) and breaks pin vertex indexing; the cure is
+direct binary append of the new morph accessors to the pin GLB —
+every pre-existing byte preserved, identity by construction (vertex
+order first proven identical per-index, ≤ 4.4e-7 m). (3) GLB parsing
+for gates: exporters split meshes into per-material primitives
+(aggregate ALL primitives or the census silently reads a fraction
+of the body), sparse accessors use uint8 indices too, and
+position-keyed comparisons need canonicalised keys (float −0.0 vs
++0.0 differ as bytes; NaN-position verts — one measured rig carries
+551, all faceless orphans — are dropped by exporters and must be
+excluded NaN-aware, not chased as mismatches).
+
+---
+
+Provenance: rig-lessons ledger entry L-155 at ledger line 4213 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-156 (ledger line 4223) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-156
+Ledger line: 4223
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Hand adjustments to hash-bound fitting inputs belong in the record
+as commands. Where fitting inputs are plain documents and hand
+fitting lives in a GUI outside the record, provenance forks
+silently. The cure wraps the UNCHANGED documents in an envelope
+whose adjustment log is a command stack (named data commands,
+captured prior state, per-step result hashes). Two traps, both
+measured by planted controls: (1) a prior-state payload carrying
+only the replaced VALUE cannot restore a document byte-for-byte —
+vectors are ordered, so undo must capture the vector INDEX
+alongside the value, or an honest record's hash chain diverges
+after an undo even though every value is right; (2) a single
+top-level self-hash does not convict a rewritten log — editing an
+entry and re-sealing the top hash passes a naive verify; what
+convicts it is replaying the chain from the genesis state
+(reconstructed by inverting the log) and recomputing every step
+hash. Equivalence rule: provenance lives in the envelope, never in
+the consumed documents — a hand adjustment that lands exactly on
+the code value exports documents byte-identical to the code path's
+own files (gate-proven).
+
+---
+
+Provenance: rig-lessons ledger entry L-156 at ledger line 4223 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-157 (ledger line 4233) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-157
+Ledger line: 4233
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Two silent weight-transfer failure modes. (1) Blender's Data
+Transfer operator reports success while writing NOTHING when the
+target mesh lacks pre-created vertex groups (measured 0/10,243
+verts weighted; pre-creating the 54 groups first gave
+10,243/10,243). Any transfer script must create the groups
+explicitly and verify coverage by count, never by the operator's
+return. (2) Nearest-surface correspondence is only valid where the
+two bodies' rest poses coincide: where the source's rest hands lie
+against its thighs, a target's hand/forearm verts mapped onto the
+source's thigh surface and took leg/hip weights (hand+finger mass
+exactly 0.0 on the target while coverage read "0 zero-weight
+verts" — full but wrong). The tell is per-joint weight-mass
+comparison against the source (measured hand mass 349.7 source vs
+0.0 target). The cure is region-scoped deterministic
+segment-proximity weights (inverse-square over the fitted chain,
+capsule region, smooth blend band at the boundary), plus
+re-transfer of any garment that inherited the broken region.
+Applies to every weight-transfer pass and any coverage gate that
+counts weighted verts without comparing per-joint mass.
+
+---
+
+Provenance: rig-lessons ledger entry L-157 at ledger line 4233 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-158 (ledger line 4243) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-158
+Ledger line: 4243
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+A backing plate cloned from a body's own surface faces can project
+as a mask over the wrong body region in pack cameras: judge
+constructions in the render, not the data. Twice in one tranche, a
+fringe backing plate cloned from the body's own surface faces (two
+different height bands) rendered as a solid dark mask over the
+lower face in the pack cameras while every data-level probe (vertex
+ranges, evaluated depsgraph positions, face centres, normals) read
+correct. The construction was rejected on render evidence both
+times; the shipped cure thickens the existing fringe chunks instead
+(deterministic per-chunk scaling about its own centroid). Rule:
+when a construction's data reads right and its render reads wrong,
+the render is the verdict — bisect by solo renders per object, and
+do not ship a construction whose projection you cannot account for.
+Applies to any gap-filler / backing-shell construction judged
+through a render pack, and any lane tempted to certify geometry
+from data probes alone.
+
+---
+
+Provenance: rig-lessons ledger entry L-158 at ledger line 4243 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-159 (ledger line 4253) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-159
+Ledger line: 4253
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Two findings. (1) A parametric build carries its rig by
+construction: where a parametric builder authors skeleton, weights
+and the morph panel from the spec in one pass, transfer-class
+failure modes (empty-group writes, rest-pose correspondence errors)
+cannot occur — there is no transfer. The fit-lane gates still earn
+their keep as the verification surface: export census against a
+blend-side expectation, a rotation-from-rest battery, planted
+controls (50 zeroed verts detected 50/50; a planted bone rename
+caught by census symmetric difference), and transfer tells run as
+census checks (0 zero-weight verts on every mesh; hand/finger mass
+present on all hand groups). A twin-run of one build reproduced its
+GLB byte-identical. (2) Deriving a missing scale dial: a dial is
+recoverable only where a convention validated on the recorded
+population supplies it (in the measured case a height-ratio
+convention reproduced all eight recorded values to 4 dp) or an
+identity measurement against the shared frame supplies it
+(measured ratio exactly 1.0000 on every row, corroborated by a
+pilot build reading the spec at face value). A dial recorded
+nowhere and not fixed by convention is unrecoverable, not
+estimable. Never edit the admitted spec to carry the derived value
+— the derivation lives in the lane record.
+
+---
+
+Provenance: rig-lessons ledger entry L-159 at ledger line 4253 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-159-post2 (ledger line 4263) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-159-post2
+Ledger line: 4263
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+A spec of record is not a mesh artefact: census the artefact class
+the lane consumes before dispatch. A rig-fit batch was dispatched
+on the assumption that each subject's "pin" named a fittable
+artefact, as the principals' pins do. Firsthand census proved the
+subjects held spec records, keeper portraits, and spec-JSON pins —
+and no mesh at all: an exhaustive filename search found zero
+.blend/.glb for any of them, and the earlier parametric build
+coverage extended only to a different subject set. The chain
+therefore starts one step earlier (parametric build from the
+foundry spec, then pin admission of the built artefact, then the
+fit-method steps). A census that proves specs exist says nothing
+about meshes; before any fit/transfer/battery lane is dispatched,
+census the exact artefact class it consumes (mesh, skin, panel) per
+subject and name the producing step for any class that is absent.
+
+---
+
+Provenance: rig-lessons ledger entry L-159-post2 at ledger line 4263 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-160 (ledger line 4273) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-160
+Ledger line: 4273
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+The glTF exporter hides unskinned vertices behind a `neutral_bone`:
+a GLB zero-weight count alone never carries the export-census
+verdict. Planting 50 zero-weight vertices in a produced blend and
+exporting showed the mechanism: Blender's glTF exporter binds
+unskinned vertices to an added joint named `neutral_bone` (skin
+grows 162 → 163 joints) with real weight, so a GLB-side WEIGHTS_0
+sum reads 0 zero-weight vertices on an artefact that is
+planted-bad. The census trips on the pair of signals — blend-side
+zero count (50/50 detected) and GLB joint-count mismatch vs the
+blend (163 ≠ 162) — never on the GLB weight sums alone. (The
+produced artefact itself reads clean on every signal: 0 zero-weight
+both sides, 162 = 162 joints, target counts equal.)
+
+---
+
+Provenance: rig-lessons ledger entry L-160 at ledger line 4273 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-162 (ledger line 4293) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-162
+Ledger line: 4293
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Heights beyond a parametric chassis's authored range: bake at the
+ceiling, post-scale uniformly, verify the bake first. The chassis
+height multiplier is authored over a bounded range (measured
+0.94–1.075, i.e. 1.557–1.780 m on a 1.6721 m chassis); a spec height
+of 1.82 m sits outside it. The honest route: bake at the range
+ceiling, run composition verify on the bake (it checks the bake's
+own height factor — post-scaling first would void the identity),
+then apply a uniform post-scale P as a separate recorded step —
+mesh vertex data including every shape key ×P, object locations
+×P, armature object scale ×P — and verify the produced artefact by
+read-backs (measured: P = 1.0125124; height 1.81996 vs 1.82 target;
+ring measurements on spec to 0.0003 cm). Two headless traps rode
+along: `bpy.ops.pose.*` polls fail in background mode (reset pose
+bones by writing rotation_quaternion/location/scale directly), and
+a script's mode word after `--` occupies an argv slot (slice past
+it, or the script opens a file named after the mode).
+
+---
+
+Provenance: rig-lessons ledger entry L-162 at ledger line 4293 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-163 (ledger line 4303) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-163
+Ledger line: 4303
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Authoring-side presentation flags do not cross glTF; the consuming
+renderer needs its own contracts. Three measured cases from
+rendering one admitted pin in a second renderer. (1) `hide_render`
+has no glTF carrier — twelve hair guide meshes exported as ordinary
+meshes and occluded the face; the durable fix is a name contract on
+the consuming side (a `Guide` name segment = construction geometry,
+hidden by default, printed, overridable), not an asset edit. (2) A
+mesh authored inside-out (winding and normals inverted together;
+measured agreement 1.000, closure 1.000, signed volume negative)
+looks correct in the authoring tool because double-sided materials
+flip the shading normal per fragment, but an engine whose facing
+contract is winding shades its whole visible surface as back faces;
+the cure is loader-side orientation normalisation gated on decisive
+evidence only (self-consistent winding + negative volume + closure
+≥ 0.9), which provably abstains on open shells and on deliberately
+reversed winding. (3) "Vertex paint carries the colour" is a
+per-asset convention, not a law: one fixture's paint literally
+equals its material factors, while pipeline pins carry
+constant-white paint with the colour in the factors — a backend
+that drops the factor whenever paint exists renders the pins'
+garments white. Measure the paint (constant-white vs
+coloured/varying) and key the factor rule on the measurement.
+General form: before rendering any newly admitted asset in a second
+renderer, census the presentation conventions the asset actually
+uses (visibility, orientation, colour carriage) against the
+renderer's contracts — the asset will not tell you where they
+diverge; a control render against the authoring renderer's own read
+will.
+
+---
+
+Provenance: rig-lessons ledger entry L-163 at ledger line 4303 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-164 (ledger line 4313) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-164
+Ledger line: 4313
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+A hand-contact FK search that plateaus across placements is a
+staging-geometry floor: change the staging, not the search. In a
+two-figure contact tranche, one figure's waist contact was searched
+three times. From a kneeling placement the best hand distance
+floored at ~0.353 m (right) / 0.352 m (left) — both hands, two
+placements, same plateau: the kneeling figure's shoulder sits
+~0.7 m above a floor-level waist and the arm chain is ~0.55 m, so
+no arm angles close the gap. The cure was staging: the searching
+figure re-staged side-lying parallel to the reclining figure, and
+the same search then reached 0.0484 m with the free top arm. Two
+corollaries: (1) search BOTH hands and record both — a first search
+covering only the far-side hand read as an arm problem for a full
+cycle; (2) the numerically best hand (0.0021 m) was rejected on
+anatomy: that arm is underneath the side-lying body and the FK
+solve spears it through the figure's own torso — an FK distance is
+a candidate, not a contact; the free arm's 0.0484 m is the honest
+contact.
+
+---
+
+Provenance: rig-lessons ledger entry L-164 at ledger line 4313 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-165 (ledger line 4323) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-165
+Ledger line: 4323
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+A placement-switch frame constant living in two places half-applies
+silently. A staged scene switched segment placements at a clip
+frame; moving the switch meant editing the threshold inside the
+placement function — but the rotation-keyframe sampler carried its
+own hardcoded copy of the same frame number, so after the edit the
+armatures' locations stepped to the new placement while their
+rotations stayed on the old one. Nothing errored: the downstream
+search ran and returned a self-consistent result against a target
+derived from the half-applied staging. The tell was the target
+itself: its height coordinate was impossible for the placement it
+claimed (a reclining figure's waist target at standing height).
+Cure: single definition for the constant; after the fix the target
+re-derived identical to the pre-change search's target — the
+cross-check that proved the staging was whole again. Rule: any
+switch/threshold constant that more than one code path samples gets
+ONE definition, and after any staging change the derived measures
+(targets, contact points) are re-derived and checked against the
+scene's own geometry before results are believed.
+
+---
+
+Provenance: rig-lessons ledger entry L-165 at ledger line 4323 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-166 (ledger line 4333) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-166
+Ledger line: 4333
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Spine atlas `bounds` can be stored in logical (unrotated)
+orientation: test the swapped reading for impossibility before
+debugging UVs. Rendering a Spine 4.2 extraction fragmented for
+hours under the textbook assumption that a rotated region's packed
+size is `(bounds.h, bounds.w)`. The decisive check is arithmetic,
+not visual: for two measured regions the swapped reading makes the
+trimmed size exceed the original size in `offsets` (263 > 243;
+245 > 140) — impossible — while the unswapped reading (bounds are
+the logical, unrotated size; the page footprint is what swaps) is
+consistent for every region. When a Spine render fragments, run
+that inequality over all rotated regions first; it selects the
+atlas convention mechanically.
+
+---
+
+Provenance: rig-lessons ledger entry L-166 at ledger line 4333 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-167 (ledger line 4343) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-167
+Ledger line: 4343
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+PIL affine warps: `solve(D, S)` returns the transpose of the
+dst→src map, and a translation-only probe cannot catch it.
+Per-triangle texture warping with `Image.transform(..., AFFINE,
+...)`: with D the destination point-rows and S the source
+point-rows, the coefficient matrix PIL needs is `solve(D, S).T`,
+not `solve(D, S)`. The untransposed form still passes a
+pure-translation unit probe (the matrix is symmetric there) and
+then samples empty space for every rotated/sheared triangle — the
+failure reads as "most attachments missing" while geometry, draw
+order, and UVs all verify. Probe any affine-warp helper with a
+rotated triangle, never only a translation.
+
+---
+
+Provenance: rig-lessons ledger entry L-167 at ledger line 4343 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-168 (ledger line 4353) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-168
+Ledger line: 4353
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Flicker-safety (OE-1b) cycle counting belongs on luminance, with
+amplitude + period discrimination; counting cycles in performed
+face weights counts blinks as strobes. A draft instrument that
+counted polarity cycles in performed FaceWeights (no amplitude
+floor, no period band) FAILed a healthy scene: authored blinks are
+full-amplitude eyelid swings, so any living performance "strobes"
+under that instrument. The instrument of record counts extrema
+cycles in **luminance** series, only when the swing reaches 8/255
+**and** the half-cycle completes within 20 frames; slower/smaller
+swings are reported raw, never counted. Under it the same scene
+passes with the blinks visible in the raw column — reported life,
+not counted hazard. When two instruments disagree, find the one the
+gate's own record used before believing either.
+
+---
+
+Provenance: rig-lessons ledger entry L-168 at ledger line 4353 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-169 (ledger line 4363) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-169
+Ledger line: 4363
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Measure transition duration as last-exit → first-arrival span;
+10–90% crossings are corrupted by plateau events and in-ramp
+overshoot. The first form of a transition gate (10%/90% crossing
+width between beat plateaus) failed correct clips twice over: an
+event sitting on the settle plateau (a blink) crosses the *next*
+segment's levels and reports a 0.3f "transition", and an emphasis
+overshoot inside a 32f ramp pulls the 90% crossing early (19.95f
+reported). The robust measure is span: the last exit from the start
+plateau (1%-of-delta tolerance) to the first arrival at the end
+plateau. Under it, authored ramps measure 31.4/15.7/23.6f against
+their 32/16/24f authoring, and a 12f baseline still fails every
+band — the control separation survives the instrument fix. Applies
+to any gate that measures performed transition durations from
+sampled channels.
+
+---
+
+Provenance: rig-lessons ledger entry L-169 at ledger line 4363 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-171 (ledger line 4383) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-171
+Ledger line: 4383
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Freeze hashes are toolchain-build-bound: verify admitted clips by
+canonical recomputation, never by re-freeze. Re-freezing a source
+clip with a later build of the freeze tool is deterministic
+(identical output twice) but does NOT reproduce the admitted freeze
+hash — the later build renormalises values before hashing. A frozen
+document is self-consistent: the sha256 of its canonical output
+(trailing newline stripped) equals its own freeze block exactly,
+for both the older library and new clips. Admission verification
+therefore recomputes the canonical hash of the frozen document; a
+re-freeze comparison manufactures a false STALE verdict against
+good clips. Applies to every motion-clip admission/verification
+surface and any gate that compares freeze hashes across tool
+builds.
+
+---
+
+Provenance: rig-lessons ledger entry L-171 at ledger line 4383 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-172 (ledger line 4393) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-172
+Ledger line: 4393
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+FaceKit-class rigs distribute the morph panel: drive every carrier
+mesh, and census the carriers. On the measured rigs, the body mesh
+carries ZERO `Fac_` keys — the panel lives on a face plate plus
+~16 face-kit part meshes (iris, pupil, sclera, lash, highlight,
+mouth line, oral cavity, teeth, tongue, brows). A binder that
+drives morphs on the body mesh alone silently drives nothing: gates
+that only check keyframing pass while the blink never happens. The
+catching check is a judged-size blink-floor face frame. Binder law:
+a parameter is a face state — apply it to every mesh whose
+key_blocks carry the morph, and print the carrier census in the
+bind report so a zero-carrier drive is impossible to miss. Applies
+to all clip binding/playback tooling that drives `Fac_` morphs on
+distributed-panel rigs, and any future binder or runtime evaluator.
+
+---
+
+Provenance: rig-lessons ledger entry L-172 at ledger line 4393 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-173 (ledger line 4403) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-173
+Ledger line: 4403
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Two render-evidence traps. (a) Blender writes a `tEXt` Date chunk
+into every PNG, so two pixel-identical renders can differ in file
+bytes (and md5) whenever they cross a one-second boundary —
+twin-render determinism must compare decoded pixels, never file
+bytes. (b) A texture path stored as a bare relative path (no `//`
+prefix) resolves against the render process's working directory,
+NOT the blend's directory: a measured rig rendered uniform magenta
+(missing-texture colour) until the binder ran with the asset's root
+as cwd, whereupon skin/iris rendered correctly with no artefact
+change. When a rig renders magenta, check path resolution
+(`bpy.path.abspath()`) and `image.has_data` before suspecting
+materials or textures — in the measured case both texture files
+were valid all along.
+
+---
+
+Provenance: rig-lessons ledger entry L-173 at ledger line 4403 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.
+
+---
+
+---
+origin_lane: restricted
+content_label: sfw
+evidence: W11 reclassification dossier 2026-12-01: rig-lessons ledger entry L-174 (ledger line 4413) — gate recommendation EXTRACTABLE; extract and inseparability note of record in W11-RECLASS-DOSSIERS.md. Owner ruling by tap 2026-12-02 06:38 PT approved the 27 uncontested dossiers for reclassification and bloch migration (L-170 held separately by the same ruling; L-161 NOT EXTRACTABLE and L-77 not-a-candidate are outside the set). Drift check 2026-12-02: entry heading verified at the W11-recorded ledger line and every dossier-quoted measurement verified present in the current ledger entry — no content drift.
+---
+<!-- bloch:proposer pax-moondeep-mcp-lane -->
+Rig-lessons ledger — post-census entry (W11 reclassification migration)
+Ledger: ~/workspace/rig-lessons-20261127/LESSONS.md
+Entry id (by ledger position): L-174
+Ledger line: 4413
+Classification: SFW transferable mechanism, RECLASSIFIED from the
+ledger's recorded nsfw label by Owner ruling (tap, 2026-12-02
+06:38 PT) on W11 dossier evidence (EXTRACTABLE at the gate).
+Origin lane: ntranch/moondeep-rig-programme
+Content label: sfw
+Migration: GAME-LESSONS-TO-MCP RULE (Owner, 2026-11-27), mapping
+M-5 follow-on via W11 dossiers; gated path memory_propose -> memory_promote.
+Note: the text below is the W11 dossier's proposed extract,
+reproduced verbatim. The original ledger entry remains of record
+in the ledger under its recorded label; this extract is what the
+Owner's ruling reclassifies. This header is migration provenance only.
+Corrections and addenda travel with their entries (Rule 13).
+---
+
+Panel-key zone bleed is measured by displaced-vert count per morph;
+travel gates alone do not catch it. A morph-travel probe (apply each
+binder morph at 1.0 on its carriers, census evaluated displacement)
+separates healthy panels from zone-bleeding ones where
+panelbar/travel gates cannot: zone-tight panels displace
+tens-to-hundreds of verts per morph (measured healthy examples:
+27 verts for a mouth-open key, 36 for a brow key), while one
+admitted panel displaces 3,127 verts for its mouth-open key and
+10,827 for its eye-close key — and at judged size its mouth peak
+visibly bunches the chin and wrinkles the neck. The clips that drive
+such a panel still perform (parameters move geometry, gates pass),
+but the deformation shape is a rig defect of record, named per
+subject, never silently worked around by shrinking clip amplitudes.
+Report displaced-vert count + max/mean travel per morph beside any
+panel admission.
+
+---
+
+Provenance: rig-lessons ledger entry L-174 at ledger line 4413 (`~/workspace/rig-lessons-20261127/LESSONS.md`), extract per W11 reclassification dossier 2026-12-01 (`~/workspace/proving-ground-harvest-20261201/W11-RECLASS-DOSSIERS.md`); reclassified nsfw -> sfw by Owner ruling (tap) 2026-12-02 06:38 PT. origin_lane=ntranch/moondeep-rig-programme; content_label=sfw.

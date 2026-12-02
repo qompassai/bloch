@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{atomic_write, memory_inbox, BlochError, Result};
+use crate::{atomic_write, memory_inbox, stamp_proposal_hash, BlochError, Result};
 
 /// Maximum accepted size of `.ai/roadmap.md`, in bytes.
 pub const ROADMAP_MAX_BYTES: u64 = 1_048_576;
@@ -2189,7 +2189,7 @@ pub fn run_verify_command(command: &str, root: &Path, timeout: Duration) -> Veri
 fn file_inbox_best_effort(root: &Path, stamp: &LabelStamp, topic: &str, content: &str) {
     // Best-effort secondary surface: attempts.jsonl is the record of
     // truth; an inbox failure must not lose the attempt outcome.
-    let labelled = format!("{}{}", label_frontmatter(stamp), content);
+    let labelled = stamp_proposal_hash(&format!("{}{}", label_frontmatter(stamp), content));
     let _ = memory_inbox(root, "bloch", topic, &labelled);
 }
 

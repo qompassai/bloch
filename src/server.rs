@@ -37,7 +37,10 @@ use crate::roadmap::{
     read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt,
     TaskStatus,
 };
-use crate::{memory_inbox, memory_promote, run_git, BlochError, McpRefusal, Result};
+use crate::{
+    content_sha256, memory_inbox, memory_promote, run_git, stamp_proposal_hash,
+    strip_proposal_hash_marker, verify_proposal_hash, BlochError, McpRefusal, Result,
+};
 
 /// Maximum bytes accepted for one JSON-RPC line. The bound itself
 /// is owned by the era guard since v0.4; this name is kept as the
@@ -845,7 +848,7 @@ mod tools {
         annotations = read()
     )]
         MemoryGet,
-        /// Write, inbox only. File a memory entry into a repo's .ai/memory/inbox. Requires the repo's current fencing generation + a live MATE lease. Cannot promote, touch promoted entries, or CHECKLIST.md. Nsfw content into a general-lane repo refused (lane wall).
+        /// Write, inbox only. File a memory entry into a repo's .ai/memory/inbox. Requires the repo's current fencing generation + a live MATE lease. Cannot promote, touch promoted entries, or CHECKLIST.md. Nsfw content into a general-lane repo refused (lane wall). The filed candidate is SHA-256 hash-bound at propose time (bloch:content_sha256 marker in the record; the hash is returned as content_sha256).
         #[tool(
         name = "memory_propose",
         schema = obj(json!({
@@ -861,7 +864,7 @@ mod tools {
         annotations = write()
     )]
         MemoryPropose,
-        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence.
+        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation.
         #[tool(
         name = "memory_promote",
         schema = obj(json!({
@@ -1288,10 +1291,17 @@ impl McpServer {
             agent,
             content
         );
-        let fname = memory_inbox(&repo.root, &agent, &topic, &labelled)
+        // Hash binding (Owner ruling 2026-12-02): the candidate's
+        // bytes are SHA-256-bound in the proposal record itself, so
+        // memory_promote can refuse any bytes that differ from the
+        // ones proposed and reviewed here.
+        let proposal_hash = content_sha256(labelled.as_bytes());
+        let stamped = stamp_proposal_hash(&labelled);
+        let fname = memory_inbox(&repo.root, &agent, &topic, &stamped)
             .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         let result = serde_json::json!({
             "content_label": stamp.content_label.as_str(),
+            "content_sha256": proposal_hash,
             "file": fname,
             "generation": repo.generation,
             "origin_lane": stamp.origin_lane.as_str(),
@@ -1354,6 +1364,12 @@ impl McpServer {
                 evidence
             ))));
         }
+        // Hash-binding state for the attestation below. The plain
+        // path resolves both hashes from the verified candidate
+        // after the promotion lands; the reclassification path
+        // resolves them at re-stamp time, inside the branch.
+        let mut proposed_hash = String::new();
+        let mut promoted_hash = String::new();
         if let Some(target) = arg_str(args, "reclassify_to") {
             let target_label = ContentLabel::parse(&target).ok_or_else(|| {
                 String::from(McpRefusal::InvalidParams(format!(
@@ -1367,26 +1383,93 @@ impl McpServer {
                     "nsfw->sfw reclassification is a gated act and must cite evidence".to_string(),
                 )));
             }
+            // Reclassification rewrites the candidate, so the
+            // hash chain is verified and re-stamped here: the
+            // original binding is checked before any byte changes,
+            // the rewrite names the hash it supersedes, and the new
+            // bytes are stamped with their own binding, which
+            // memory_promote then verifies like any other
+            // candidate.
+            let from_hash = verify_proposal_hash(&content).map_err(|e| format!("{e}"))?;
             let stamp = parse_label_frontmatter(&content, repo.lane);
             let new_stamp = LabelStamp {
                 origin_lane: stamp.origin_lane,
                 content_label: target_label,
                 evidence: re_evidence.clone(),
             };
-            let body = strip_frontmatter(&content);
+            let body = strip_proposal_hash_marker(&strip_frontmatter(&content));
             let rewritten = format!(
-                "{}<!-- bloch:reclassified_by {} evidence: {} -->\n{}",
+                "{}<!-- bloch:reclassified_by {} evidence: {} -->\n<!-- bloch:reclassified_from_sha256 {} -->\n{}",
                 label_frontmatter(&new_stamp),
                 promoter,
                 re_evidence,
+                from_hash,
                 body
             );
+            let rewritten = stamp_proposal_hash(&rewritten);
+            promoted_hash = verify_proposal_hash(&rewritten).map_err(|e| format!("{e}"))?;
+            proposed_hash = from_hash;
             std::fs::write(&inbox_path, rewritten)
                 .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         }
         let msg = memory_promote(&repo.root, &file, &to)
             .map_err(|e| String::from(McpRefusal::PromoteFailed(e.to_string())))?;
-        let result = serde_json::json!({"promoted": msg, "repo": repo.name});
+        if proposed_hash.is_empty() {
+            // Plain path: resolve the binding memory_promote just
+            // verified, for the attestation. (The reclassification
+            // path resolved both hashes at re-stamp time, above.)
+            if let Ok(h) = verify_proposal_hash(&content) {
+                proposed_hash = h.clone();
+                promoted_hash = h;
+            }
+        }
+        // Attestation (Owner ruling 2026-12-02): the promotion
+        // record — appended to the target file beside the promoted
+        // entry and returned to the caller — carries the verified
+        // hash, the propose-time hash, and the promoter binding.
+        // The MCP stdio context carries no authenticated principal,
+        // so the gated promoter role (pax|owner, checked above) is
+        // bound to the strongest derived identities the tooling can
+        // see: the target repo's git identity (the identity its
+        // commits are authored under) and the server process's OS
+        // user. Neither is caller-supplied.
+        let git_name = run_git(&repo.root, &["config", "user.name"]);
+        let git_email = run_git(&repo.root, &["config", "user.email"]);
+        let git_identity = if git_name.trim().is_empty() {
+            "unset".to_string()
+        } else {
+            format!("{} <{}>", git_name.trim(), git_email.trim())
+        };
+        let os_user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "unknown".to_string());
+        let at = now_epoch();
+        let attestation_line = format!(
+            "\n<!-- bloch:promote-attestation sha256:{promoted_hash} proposed_sha256:{proposed_hash} hash_verified:true promoter:{promoter} git_identity:{git_identity} os_user:{os_user} at:{at} -->\n"
+        );
+        let target_path = repo.root.join(".ai").join("memory").join(&to);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&target_path)
+                .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
+            f.write_all(attestation_line.as_bytes())
+                .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
+        }
+        let result = serde_json::json!({
+            "attestation": {
+                "at_epoch": at,
+                "git_identity": git_identity,
+                "hash_verified": true,
+                "os_user": os_user,
+                "promoter": promoter,
+                "proposed_sha256": proposed_hash,
+                "sha256": promoted_hash
+            },
+            "promoted": msg,
+            "repo": repo.name
+        });
         let _ = self.rebuild();
         Ok(result)
     }
@@ -2878,6 +2961,107 @@ mod tests {
         let patterns =
             fs::read_to_string(fx.repo_a.join(".ai").join("memory").join("patterns.md")).unwrap();
         assert!(patterns.contains("sprocket gate passed"));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn promote_hash_binding_attestation_and_tamper_refusals() {
+        let fx = fixture();
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-1", "topic": "hash-binding",
+                "content": "hash bound finding", "generation": 3
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        let fname = sc["file"].as_str().unwrap().to_string();
+        let proposed_hash = sc["content_sha256"].as_str().unwrap().to_string();
+        assert_eq!(proposed_hash.len(), 64, "{}", sc);
+        let inbox_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+        let patterns_path = fx.repo_a.join(".ai").join("memory").join("patterns.md");
+
+        // Adversarial (a): the candidate's bytes change between
+        // propose and promote. Refused by name, both hashes in the
+        // refusal, nothing promoted, candidate left in place.
+        let original = fs::read_to_string(&inbox_path).unwrap();
+        let tampered = format!("{original}\nsneaky extra line");
+        fs::write(&inbox_path, &tampered).unwrap();
+        let actual_hash =
+            crate::content_sha256(crate::strip_proposal_hash_marker(&tampered).as_bytes());
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        let text = result_text(&resp);
+        assert!(text.contains("proposal_hash_mismatch"), "{text}");
+        assert!(text.contains(&proposed_hash), "{text}");
+        assert!(text.contains(&actual_hash), "{text}");
+        assert!(inbox_path.exists());
+        let patterns = fs::read_to_string(&patterns_path).unwrap_or_default();
+        assert!(!patterns.contains("sneaky extra line"), "{patterns}");
+
+        // The untampered bytes promote, and the promotion carries
+        // its attestation in the result and in the target file.
+        fs::write(&inbox_path, &original).unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let att = &resp["result"]["structuredContent"]["attestation"];
+        assert_eq!(att["sha256"].as_str().unwrap(), proposed_hash);
+        assert_eq!(att["proposed_sha256"].as_str().unwrap(), proposed_hash);
+        assert_eq!(att["hash_verified"], serde_json::json!(true));
+        assert_eq!(att["promoter"].as_str().unwrap(), "pax");
+        let patterns = fs::read_to_string(&patterns_path).unwrap();
+        assert!(patterns.contains("hash bound finding"), "{patterns}");
+        assert!(patterns.contains("bloch:promote-attestation"), "{patterns}");
+        assert!(
+            patterns.contains(&format!("sha256:{proposed_hash}")),
+            "{patterns}"
+        );
+
+        // Adversarial (b): a fully labelled candidate that was
+        // never hash-bound at propose time is refused by name.
+        let inbox = fx.repo_a.join(".ai").join("memory").join("inbox");
+        fs::write(
+            inbox.join("1700000003-worker-1-unbound.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n<!-- bloch:proposer worker-1 -->\nunbound finding",
+        )
+        .unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": "1700000003-worker-1-unbound.md", "to": "patterns.md",
+                "promoter": "owner", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("proposal_hash_missing"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox.join("1700000003-worker-1-unbound.md").exists());
         let _ = fs::remove_dir_all(&fx.base);
     }
 

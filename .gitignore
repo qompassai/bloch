@@ -18,3 +18,7 @@ Thumbs.db
 
 # mdBook output
 /book/
+
+# Nix flake build outputs
+result
+.direnv/

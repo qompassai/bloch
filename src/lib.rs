@@ -2920,6 +2920,10 @@ pub(crate) enum McpRefusal {
     PromoteFailed(String),
     #[refusal(code = "promoter_not_gatekeeper")]
     PromoterNotGatekeeper(String),
+    #[refusal(code = "proposal_hash_mismatch")]
+    ProposalHashMismatch(String),
+    #[refusal(code = "proposal_hash_missing")]
+    ProposalHashMissing(String),
     #[refusal(code = "proposer_is_promoter")]
     ProposerIsPromoter(String),
     #[refusal(code = "query_too_long")]
@@ -2954,6 +2958,108 @@ pub(crate) enum McpRefusal {
     UnlabelledOutcome(String),
 }
 
+/// SHA-256 of raw bytes, lowercase hex. The hash that binds a
+/// promotion to the exact candidate bytes reviewed at propose time
+/// (Owner ruling 2026-12-02: hash-bind at propose, verify at
+/// promote, record attestation).
+pub fn content_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+const PROPOSAL_HASH_PREFIX: &str = "<!-- bloch:content_sha256 ";
+const PROPOSAL_HASH_SUFFIX: &str = " -->";
+
+/// Split a candidate into (recorded propose-time hash, bytes with
+/// the marker line removed). The marker is a single HTML comment
+/// line of the form `<!-- bloch:content_sha256 <64 hex> -->`; the
+/// hash input is the candidate bytes with that one line removed,
+/// so a marker is never asked to cover itself.
+fn split_proposal_hash_marker(content: &str) -> Option<(String, String)> {
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(PROPOSAL_HASH_PREFIX) {
+            if let Some(hex) = rest.strip_suffix(PROPOSAL_HASH_SUFFIX) {
+                let mut stripped = String::with_capacity(content.len());
+                stripped.push_str(&content[..offset]);
+                stripped.push_str(&content[offset + line.len()..]);
+                return Some((hex.trim().to_string(), stripped));
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The candidate bytes with any propose-time hash marker removed
+/// (the exact input the recorded hash covers). Unmarked content is
+/// returned unchanged.
+pub fn strip_proposal_hash_marker(content: &str) -> String {
+    match split_proposal_hash_marker(content) {
+        Some((_, stripped)) => stripped,
+        None => content.to_string(),
+    }
+}
+
+/// Stamp a candidate with its propose-time content hash. The
+/// marker line is inserted immediately after the frontmatter block
+/// when one is present, else at the head of the file.
+pub fn stamp_proposal_hash(content: &str) -> String {
+    let hash = content_sha256(content.as_bytes());
+    let marker = format!("{PROPOSAL_HASH_PREFIX}{hash}{PROPOSAL_HASH_SUFFIX}\n");
+    if content.starts_with("---\n") {
+        if let Some(end) = content[4..].find("\n---\n") {
+            let at = 4 + end + 5;
+            let mut out = String::with_capacity(content.len() + marker.len());
+            out.push_str(&content[..at]);
+            out.push_str(&marker);
+            out.push_str(&content[at..]);
+            return out;
+        }
+    }
+    format!("{marker}{content}")
+}
+
+/// Verify a candidate against its propose-time hash binding. Ok
+/// carries the recorded hash. A candidate with no marker is
+/// refused (proposal_hash_missing): bytes that were never
+/// hash-bound at propose time cannot be promoted on trust. A
+/// candidate whose bytes changed since the stamp is refused
+/// (proposal_hash_mismatch) with both hashes named.
+pub fn verify_proposal_hash(content: &str) -> Result<String> {
+    match split_proposal_hash_marker(content) {
+        None => Err(BlochError::GitFailed(String::from(
+            McpRefusal::ProposalHashMissing(
+                "candidate carries no propose-time content hash (bloch:content_sha256 \
+                 marker). Bytes that were never hash-bound at propose time cannot be \
+                 promoted; re-propose the candidate so the promotion binds to the \
+                 reviewed bytes."
+                    .to_string(),
+            ),
+        ))),
+        Some((recorded, stripped)) => {
+            let actual = content_sha256(stripped.as_bytes());
+            if recorded == actual {
+                Ok(recorded)
+            } else {
+                Err(BlochError::GitFailed(String::from(
+                    McpRefusal::ProposalHashMismatch(format!(
+                        "candidate bytes do not match the propose-time hash: recorded \
+                         sha256 {recorded}, actual sha256 {actual}. The candidate \
+                         changed after proposal; re-propose the current bytes."
+                    )),
+                )))
+            }
+        }
+    }
+}
+
 /// Promote an inbox entry to a curated memory file.
 /// Appends inbox/<file> content to .ai/memory/<target>, then moves the
 /// inbox file to .ai/memory/archive/.
@@ -2963,7 +3069,9 @@ pub(crate) enum McpRefusal {
 /// Gates, in order: the D-1030 birth-metadata gate (the candidate must
 /// carry parseable origin_lane + content_label from birth), then the
 /// SPEC §9 lane wall (a candidate whose effective label is nsfw may
-/// not be promoted into a general-lane repo).
+/// not be promoted into a general-lane repo), then the propose-time
+/// hash binding (the candidate's bytes must hash to the value
+/// stamped when it was proposed).
 pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
     const ALLOWED: &[&str] = &["decisions.md", "patterns.md", "current.md", "lessons.md"];
     if !ALLOWED.contains(&target) {
@@ -3021,6 +3129,16 @@ pub fn memory_promote(root: &Path, file: &str, target: &str) -> Result<String> {
             ),
         )));
     }
+
+    // Hash binding (Owner ruling 2026-12-02): the promotion must
+    // move exactly the bytes that were hash-bound at propose time.
+    // Runs after the birth-metadata and lane-wall gates so those
+    // refusals keep their names for candidates that fail them; a
+    // candidate passing both is refused here if its bytes were
+    // never bound (proposal_hash_missing) or changed since the
+    // stamp (proposal_hash_mismatch, both hashes named). The
+    // refusal leaves the inbox entry and the target untouched.
+    verify_proposal_hash(&content)?;
 
     let dest = mem_dir.join(target);
     let existing = std::fs::read_to_string(&dest).unwrap_or_default();
@@ -3428,7 +3546,7 @@ mod tests {
         fs::create_dir_all(mem_dir.join("inbox")).unwrap();
         fs::write(
             mem_dir.join("inbox").join("123-agent-test.md"),
-            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\nnew insight",
+            stamp_proposal_hash("---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\nnew insight"),
         )
         .unwrap();
         fs::write(mem_dir.join("decisions.md"), "old decision").unwrap();
@@ -3448,6 +3566,29 @@ mod tests {
         assert!(memory_promote(&root, "../evil.md", "decisions.md").is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proposal_hash_stamp_verify_round_trip() {
+        let content =
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\nbody text";
+        let stamped = stamp_proposal_hash(content);
+        assert!(stamped.contains("bloch:content_sha256"), "{stamped}");
+        assert_eq!(strip_proposal_hash_marker(&stamped), content);
+        assert_eq!(
+            verify_proposal_hash(&stamped).unwrap(),
+            content_sha256(content.as_bytes())
+        );
+        // Changed bytes: refused by name, both hashes in the refusal.
+        let tampered = format!("{stamped}\nextra");
+        let err = verify_proposal_hash(&tampered).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("proposal_hash_mismatch"), "{msg}");
+        assert!(msg.contains(&content_sha256(content.as_bytes())), "{msg}");
+        // No marker: refused as never bound.
+        let err = verify_proposal_hash(content).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("proposal_hash_missing"), "{msg}");
     }
 
     #[test]
@@ -3490,7 +3631,7 @@ mod tests {
         // Fully labelled: the same gate lets the promotion through.
         fs::write(
             mem_dir.join("inbox").join("125-agent-full.md"),
-            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\nnew insight",
+            stamp_proposal_hash("---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\nnew insight"),
         )
         .unwrap();
         let msg = memory_promote(&root, "125-agent-full.md", "decisions.md").unwrap();
@@ -3512,7 +3653,7 @@ mod tests {
         fs::write(mem_dir.join("decisions.md"), "old decision").unwrap();
         fs::write(
             mem_dir.join("inbox").join("126-agent-restated.md"),
-            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\n# Lesson\n\norigin_lane: NTRanch \u{b7} content_label: sfw\n\nbody text",
+            stamp_proposal_hash("---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\n# Lesson\n\norigin_lane: NTRanch \u{b7} content_label: sfw\n\nbody text"),
         )
         .unwrap();
         let msg = memory_promote(&root, "126-agent-restated.md", "decisions.md").unwrap();
@@ -3534,7 +3675,7 @@ mod tests {
         fs::create_dir_all(mem_dir.join("inbox")).unwrap();
         fs::write(
             mem_dir.join("inbox").join("123-agent-transfer.md"),
-            "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: lesson text is a rust build fix; reviewed\n---\n\nportable lesson",
+            stamp_proposal_hash("---\norigin_lane: restricted\ncontent_label: sfw\nevidence: lesson text is a rust build fix; reviewed\n---\n\nportable lesson"),
         )
         .unwrap();
         let msg = memory_promote(&root, "123-agent-transfer.md", "lessons.md").unwrap();
@@ -3554,7 +3695,7 @@ mod tests {
         fs::write(root.join(".ai").join("lane"), "lane: restricted\n").unwrap();
         fs::write(
             mem_dir.join("inbox").join("123-agent-adult.md"),
-            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n\nadult scene lesson",
+            stamp_proposal_hash("---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n\nadult scene lesson"),
         )
         .unwrap();
         let msg = memory_promote(&root, "123-agent-adult.md", "lessons.md").unwrap();

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Promote-path hash binding (Owner ruling 2026-12-02): `memory_propose` stamps each candidate with its SHA-256 (`bloch:content_sha256` marker in the record, returned as `content_sha256`); `memory_promote` refuses candidates whose bytes changed since proposal (`proposal_hash_mismatch`, both hashes named) or that were never hash-bound (`proposal_hash_missing`). Landed promotions append a `bloch:promote-attestation` record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and return it as `attestation`. nsfw->sfw reclassification verifies the original binding before rewriting and re-stamps the new bytes under a recorded `reclassified_from_sha256` chain link. Existing curated files and recorded promotions are untouched; the binding governs future promotions.
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

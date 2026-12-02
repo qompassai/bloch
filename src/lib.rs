@@ -3500,6 +3500,31 @@ mod tests {
     }
 
     #[test]
+    fn memory_promote_allows_birth_labels_restated_in_body() {
+        // W10 reproduction at the promote surface: valid birth
+        // frontmatter plus an in-body free-text restatement of the
+        // labels inside the gate's 24-line window must promote (the
+        // birth gate's overwrite semantics refused this exact shape as
+        // unlabeled_candidate during the W1 rig-lessons migration).
+        let root = tmp_root("promote-restated");
+        let mem_dir = root.join(".ai").join("memory");
+        fs::create_dir_all(mem_dir.join("inbox")).unwrap();
+        fs::write(mem_dir.join("decisions.md"), "old decision").unwrap();
+        fs::write(
+            mem_dir.join("inbox").join("126-agent-restated.md"),
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n\n# Lesson\n\norigin_lane: NTRanch \u{b7} content_label: sfw\n\nbody text",
+        )
+        .unwrap();
+        let msg = memory_promote(&root, "126-agent-restated.md", "decisions.md").unwrap();
+        assert!(msg.contains("promoted"), "{}", msg);
+        assert!(mem_dir
+            .join("archive")
+            .join("126-agent-restated.md")
+            .exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn memory_promote_lane_wall_allows_compatible_labels() {
         // Validation (§9.1): the wall is a compatibility check, not an
         // nsfw ban. An sfw record of restricted origin WITH evidence

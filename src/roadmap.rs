@@ -1690,16 +1690,23 @@ pub fn parse_label_frontmatter(text: &str, origin_fallback: Lane) -> LabelStamp 
 /// (`origin_lane` before `content_label`); an empty vector means the
 /// candidate carries its birth metadata. Scans the same bounded
 /// opening window as `parse_label_frontmatter` (24 lines), so the
-/// gate sees exactly what the label parser sees.
+/// gate sees exactly what the label parser sees. Presence semantics:
+/// a field is carried when ANY line in the window parses for it —
+/// a later free-text restatement of the field inside the window
+/// (e.g. the rig-lessons ledger's combined label line) cannot erase
+/// a parseable birth line. A field with no parseable line anywhere
+/// in the window is still missing, so the fail-closed direction is
+/// unchanged: which value wins among parseable lines remains the
+/// label parser's business, never this gate's.
 pub fn missing_birth_labels(text: &str) -> Vec<&'static str> {
     let mut origin_seen = false;
     let mut label_seen = false;
     for line in text.lines().take(24) {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("origin_lane:") {
-            origin_seen = Lane::parse(v).is_some();
+            origin_seen |= Lane::parse(v).is_some();
         } else if let Some(v) = t.strip_prefix("content_label:") {
-            label_seen = ContentLabel::parse(v).is_some();
+            label_seen |= ContentLabel::parse(v).is_some();
         }
     }
     let mut missing = Vec::new();
@@ -4132,6 +4139,51 @@ mod tests {
         }
         deep.push_str("origin_lane: general\ncontent_label: sfw\n");
         assert_eq!(missing_birth_labels(&deep).len(), 2);
+    }
+
+    #[test]
+    fn missing_birth_labels_smuggle_mirrors_still_refuse() {
+        // Reproduction (W10): a candidate whose birth frontmatter is
+        // valid but whose body re-states its labels in free text inside
+        // the 24-line window — the rig-lessons ledger convention
+        // `origin_lane: NTRanch \u{b7} content_label: sfw` — was refused as
+        // unlabeled, because each in-window label line OVERWROTE the
+        // seen flag with its own parse result. Presence is the gate's
+        // question: a parseable birth line anywhere in the window is
+        // carried, whatever free text follows it.
+
+        // Mirror (fail-closed): the free-text ledger line ALONE, with no
+        // parseable birth line anywhere, is still missing both fields.
+        let freetext_only = "# T\n\norigin_lane: NTRanch \u{b7} content_label: sfw\n";
+        assert_eq!(
+            missing_birth_labels(freetext_only),
+            vec!["origin_lane", "content_label"]
+        );
+        // An unparseable first line followed by parseable birth lines
+        // still counts — unchanged from the pre-cure last-line behaviour.
+        let junk_then_valid =
+            "origin_lane: mars\ncontent_label: maybe\norigin_lane: general\ncontent_label: sfw\n";
+        assert!(missing_birth_labels(junk_then_valid).is_empty());
+        // Labels only after the window: still unseen, still refused,
+        // even when a free-text label line sits inside the window.
+        let mut deep = String::new();
+        deep.push_str("origin_lane: NTRanch \u{b7} content_label: sfw\n");
+        for _ in 0..23 {
+            deep.push_str("filler\n");
+        }
+        deep.push_str("origin_lane: general\ncontent_label: sfw\n");
+        assert_eq!(missing_birth_labels(&deep).len(), 2);
+    }
+
+    #[test]
+    fn missing_birth_labels_restated_in_body_still_carried() {
+        // The cure direction: valid birth lines followed inside the
+        // window by free-text restatements are still carried.
+        let restated = "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: x\n---\n# T\n\norigin_lane: NTRanch \u{b7} content_label: sfw\n";
+        assert!(missing_birth_labels(restated).is_empty());
+        // Same for an unparseable duplicate of either field on its own line.
+        let dup = "---\norigin_lane: general\ncontent_label: sfw\n---\ncontent_label: maybe later\norigin_lane: mars\n";
+        assert!(missing_birth_labels(dup).is_empty());
     }
 
     #[test]

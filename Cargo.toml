@@ -55,18 +55,21 @@ protobuf = "3.7.2"
 
 # Signet integration (bloch x signet, 2026-12-02): principal
 # certificates and attestations for the promote path (WHO), with
-# the lane wall staying in decide() (WHETHER). Path deps on the
-# sibling signet checkout -- the estate mirror convention puts it
-# at ~/.GH/Qompass/signet beside this repo. The signet tree is
+# the lane wall staying in decide() (WHETHER). Signet is consumed
+# as pinned git dependencies on the public repo qompassai/signet
+# (published 2026-12-02), pinned at the publication head; the pin
+# moves only by a deliberate bump commit. The signet tree is
 # consumed through its published crate surfaces only; it is not
-# modified from here.
-signet-attest = { path = "../signet/crates/signet-attest" }
-signet-cert = { path = "../signet/crates/signet-cert" }
-signet-format = { path = "../signet/crates/signet-format" }
-signet-policy = { path = "../signet/crates/signet-policy" }
-signetd = { path = "../signet/crates/signetd" }
+# modified from here. (Pre-publication these were path deps on
+# the sibling mirror checkout; the sibling at
+# ~/.GH/Qompass/signet remains signet's own development home.)
+signet-attest = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }
+signet-cert = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }
+signet-format = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }
+signet-policy = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }
+signetd = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }
 
 [dev-dependencies]
 # Test-only: the server tests run a real signetd in-process, which
 # needs a recipient keypair to construct the daemon.
-signet-kem = { path = "../signet/crates/signet-kem" }
+signet-kem = { git = "https://github.com/qompassai/signet", rev = "fb3414297cd5e439f33a1a475f8d7a0cb23a318f" }

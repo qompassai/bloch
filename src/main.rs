@@ -649,6 +649,18 @@ fn main() {
         } else {
             roots.clone()
         };
+        // Signet identity arm (bloch x signet integration,
+        // 2026-12-02): configured by environment only
+        // (BLOCH_SIGNET_CA_PUBLIC_HEX / BLOCH_SIGNETD_SOCKET /
+        // BLOCH_SIGNET_OWNER_TAP_CODE). A configured-but-broken
+        // arm is a startup error, never a silent legacy fallback.
+        let signet = match bloch::signet::SignetConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("bloch: error: {e}");
+                std::process::exit(1);
+            }
+        };
         let config = bloch::server::ServerConfig {
             board_path: board.clone(),
             ideas_path: ideas.clone(),
@@ -656,6 +668,7 @@ fn main() {
             policy_path: policy.clone(),
             outcomes_path: outcomes.clone(),
             roots,
+            signet,
         };
         if let Err(e) = bloch::server::serve_stdio(config) {
             eprintln!("bloch: error: {}", e);

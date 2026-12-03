@@ -52,3 +52,21 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "1"
 scip = "0.10.0"
 protobuf = "3.7.2"
+
+# Signet integration (bloch x signet, 2026-12-02): principal
+# certificates and attestations for the promote path (WHO), with
+# the lane wall staying in decide() (WHETHER). Path deps on the
+# sibling signet checkout -- the estate mirror convention puts it
+# at ~/.GH/Qompass/signet beside this repo. The signet tree is
+# consumed through its published crate surfaces only; it is not
+# modified from here.
+signet-attest = { path = "../signet/crates/signet-attest" }
+signet-cert = { path = "../signet/crates/signet-cert" }
+signet-format = { path = "../signet/crates/signet-format" }
+signet-policy = { path = "../signet/crates/signet-policy" }
+signetd = { path = "../signet/crates/signetd" }
+
+[dev-dependencies]
+# Test-only: the server tests run a real signetd in-process, which
+# needs a recipient keypair to construct the daemon.
+signet-kem = { path = "../signet/crates/signet-kem" }

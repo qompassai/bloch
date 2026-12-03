@@ -173,6 +173,10 @@ pub struct ServerConfig {
     pub outcomes_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
+    /// Signet identity arm for `memory_promote` (bloch x signet
+    /// integration, 2026-12-02): pinned CA + signetd socket +
+    /// Owner-tap switch. `None` = legacy git-identity attestation.
+    pub signet: Option<crate::signet::SignetConfig>,
 }
 
 /// Refuse roots that would expose Pax's private memory (SPEC §8 law):
@@ -864,7 +868,7 @@ mod tools {
         annotations = write()
     )]
         MemoryPropose,
-        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation.
+        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate.
         #[tool(
         name = "memory_promote",
         schema = obj(json!({
@@ -874,7 +878,9 @@ mod tools {
                 "promoter": e("Promoter.", vec!["pax", "owner"]),
                 "evidence": s("Evidence: repo-relative path or commit:<sha>."),
                 "reclassify_to": e("Reclassify to.", vec!["sfw", "nsfw"]),
-                "reclassify_evidence": s("Evidence (required with reclassify_to).")
+                "reclassify_evidence": s("Evidence (required with reclassify_to)."),
+                "principal_cert": s("Hex signetcert/1 principal certificate (principal bloch-promoter). Required when the server pins a signet CA; refused on an unconfigured server."),
+                "owner_tap": s("Per-act Owner tap; required only when the server configures a tap code.")
             }), vec!["repo", "file", "to", "promoter", "evidence"]),
         annotations = write()
     )]
@@ -1412,6 +1418,65 @@ impl McpServer {
             std::fs::write(&inbox_path, rewritten)
                 .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         }
+        // Signet identity arm (bloch x signet integration,
+        // 2026-12-02): when engaged, the promotion is attested by
+        // signetd against a bloch-promoter principal certificate
+        // BEFORE anything moves, and bloch verifies the returned
+        // attestation itself. Signet supplies WHO; the gates above
+        // and memory_promote's own wall supply WHETHER. Any
+        // refusal leaves the candidate in the inbox and the target
+        // file untouched. Engagement: a configured CA pin requires
+        // a certificate for every promotion; a certificate
+        // presented to an unconfigured server refuses rather than
+        // silently downgrading to the legacy identity.
+        let mut signet_attestation: Option<crate::signet::PromotionAttestation> = None;
+        if self.config.signet.is_some() || arg_str(args, "principal_cert").is_some() {
+            let Some(config) = &self.config.signet else {
+                return Err(String::from(McpRefusal::SignetNotConfigured(
+                    "a principal certificate was presented but this server has no signet CA pin configured"
+                        .to_string(),
+                )));
+            };
+            let cert_hex = arg_str(args, "principal_cert").ok_or_else(|| {
+                String::from(McpRefusal::PrincipalCertMissing(
+                    "this server requires a signet principal certificate for promotions"
+                        .to_string(),
+                ))
+            })?;
+            let cert_bytes = crate::signet::hex_decode_any(&cert_hex)?;
+            // Bind the FINAL candidate bytes -- after any
+            // reclassification rewrite above, exactly what
+            // memory_promote is about to verify and move.
+            let final_content = std::fs::read_to_string(&inbox_path).map_err(|_| {
+                String::from(McpRefusal::EntryNotFound(format!("inbox file {}", file)))
+            })?;
+            let verified_hash = verify_proposal_hash(&final_content).map_err(|e| format!("{e}"))?;
+            proposed_hash = verified_hash.clone();
+            promoted_hash = verified_hash;
+            let stamp = parse_label_frontmatter(&final_content, repo.lane);
+            let facts = crate::signet::PromotionFacts {
+                origin_lane: stamp.origin_lane.as_str().to_string(),
+                content_label: match stamp.content_label {
+                    ContentLabel::Sfw => signet_policy::ContentLabel::Sfw,
+                    ContentLabel::Nsfw => signet_policy::ContentLabel::Nsfw,
+                },
+                target: match repo.lane {
+                    Lane::General => signet_policy::RepoSide::General,
+                    Lane::Restricted => signet_policy::RepoSide::Restricted,
+                },
+            };
+            let context = format!("bloch-promote:{}:{}", repo.name, file);
+            let now = u64::try_from(now_epoch()).unwrap_or(0);
+            signet_attestation = Some(crate::signet::obtain_promotion_attestation(
+                config,
+                &cert_bytes,
+                strip_proposal_hash_marker(&final_content).as_bytes(),
+                &context,
+                &facts,
+                arg_str(args, "owner_tap").as_deref(),
+                now,
+            )?);
+        }
         let msg = memory_promote(&repo.root, &file, &to)
             .map_err(|e| String::from(McpRefusal::PromoteFailed(e.to_string())))?;
         if proposed_hash.is_empty() {
@@ -1427,26 +1492,70 @@ impl McpServer {
         // record — appended to the target file beside the promoted
         // entry and returned to the caller — carries the verified
         // hash, the propose-time hash, and the promoter binding.
-        // The MCP stdio context carries no authenticated principal,
-        // so the gated promoter role (pax|owner, checked above) is
-        // bound to the strongest derived identities the tooling can
-        // see: the target repo's git identity (the identity its
-        // commits are authored under) and the server process's OS
-        // user. Neither is caller-supplied.
-        let git_name = run_git(&repo.root, &["config", "user.name"]);
-        let git_email = run_git(&repo.root, &["config", "user.email"]);
-        let git_identity = if git_name.trim().is_empty() {
-            "unset".to_string()
-        } else {
-            format!("{} <{}>", git_name.trim(), git_email.trim())
-        };
-        let os_user = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "unknown".to_string());
+        //
+        // Legacy arm: the MCP stdio context carries no
+        // authenticated principal, so the gated promoter role
+        // (pax|owner, checked above) is bound to the strongest
+        // derived identities the tooling can see: the target repo's
+        // git identity (the identity its commits are authored
+        // under) and the server process's OS user. Neither is
+        // caller-supplied.
+        //
+        // Signet arm (bloch x signet integration, 2026-12-02):
+        // when the arm above engaged, the promoter of record is
+        // the certificate principal and the record embeds the full
+        // signetatt/1 object, so the promotion stays verifiable
+        // offline against the pinned CA. The git-identity binding
+        // is replaced, not supplemented — one promoter of record
+        // per promotion.
         let at = now_epoch();
-        let attestation_line = format!(
-            "\n<!-- bloch:promote-attestation sha256:{promoted_hash} proposed_sha256:{proposed_hash} hash_verified:true promoter:{promoter} git_identity:{git_identity} os_user:{os_user} at:{at} -->\n"
-        );
+        let (attestation_line, attestation_json) = if let Some(signet) = &signet_attestation {
+            let line = format!(
+                "\n<!-- bloch:promote-attestation sha256:{promoted_hash} proposed_sha256:{proposed_hash} hash_verified:true promoter:{promoter} principal:{} cert_key_id:{} attestation_sha256:{} decide_verdict_id:{} signet_attestation:{} at:{at} -->\n",
+                signet.principal,
+                signet.cert_key_id,
+                signet.attestation_sha256,
+                signet.decide_verdict_id,
+                signet.attestation_hex
+            );
+            let json = serde_json::json!({
+                "at_epoch": at,
+                "attestation_sha256": signet.attestation_sha256,
+                "cert_key_id": signet.cert_key_id,
+                "decide_verdict_id": signet.decide_verdict_id,
+                "hash_verified": true,
+                "principal": signet.principal,
+                "promoter": promoter,
+                "proposed_sha256": proposed_hash,
+                "sha256": promoted_hash,
+                "signet_attestation": signet.attestation_hex
+            });
+            (line, json)
+        } else {
+            let git_name = run_git(&repo.root, &["config", "user.name"]);
+            let git_email = run_git(&repo.root, &["config", "user.email"]);
+            let git_identity = if git_name.trim().is_empty() {
+                "unset".to_string()
+            } else {
+                format!("{} <{}>", git_name.trim(), git_email.trim())
+            };
+            let os_user = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "unknown".to_string());
+            let line = format!(
+                "\n<!-- bloch:promote-attestation sha256:{promoted_hash} proposed_sha256:{proposed_hash} hash_verified:true promoter:{promoter} git_identity:{git_identity} os_user:{os_user} at:{at} -->\n"
+            );
+            let json = serde_json::json!({
+                "at_epoch": at,
+                "git_identity": git_identity,
+                "hash_verified": true,
+                "os_user": os_user,
+                "promoter": promoter,
+                "proposed_sha256": proposed_hash,
+                "sha256": promoted_hash
+            });
+            (line, json)
+        };
         let target_path = repo.root.join(".ai").join("memory").join(&to);
         {
             use std::io::Write as _;
@@ -1458,15 +1567,7 @@ impl McpServer {
                 .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         }
         let result = serde_json::json!({
-            "attestation": {
-                "at_epoch": at,
-                "git_identity": git_identity,
-                "hash_verified": true,
-                "os_user": os_user,
-                "promoter": promoter,
-                "proposed_sha256": proposed_hash,
-                "sha256": promoted_hash
-            },
+            "attestation": attestation_json,
             "promoted": msg,
             "repo": repo.name
         });
@@ -2278,6 +2379,7 @@ mod tests {
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+            signet: None,
         })
         .unwrap()
     }
@@ -3065,6 +3167,296 @@ mod tests {
         let _ = fs::remove_dir_all(&fx.base);
     }
 
+    /// Signet test rig: a CA, the daemon's holder key, and a real
+    /// signetd serving on a fixture-local socket — the production
+    /// path (`signetd::serve` + `signetd::call`, wall clock).
+    struct SignetRig {
+        ca: signet_cert::CaKeypair,
+        holder: signet_cert::HolderKey,
+        socket: PathBuf,
+    }
+
+    fn signet_rig(fx: &Fixture) -> SignetRig {
+        let ca = signet_cert::CaKeypair::generate();
+        let holder = signet_cert::HolderKey::generate();
+        let daemon_holder = signet_cert::HolderKey::from_secret_bytes(&holder.secret_bytes());
+        let socket = fx.base.join("signetd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut daemon = signetd::Daemon::new(
+            ca.public(),
+            daemon_holder,
+            signet_kem::RecipientKeypair::generate(),
+            None,
+        );
+        std::thread::spawn(move || {
+            let _ = signetd::serve(&listener, &mut daemon);
+        });
+        SignetRig { ca, holder, socket }
+    }
+
+    fn signet_server(fx: &Fixture, rig: &SignetRig, tap: Option<String>) -> McpServer {
+        let policy_path = fx.base.join("appa.toml");
+        fs::write(&policy_path, policy_text()).unwrap();
+        let config = crate::signet::SignetConfig::from_parts(
+            &signet_format::hex_encode(rig.ca.public().as_bytes()),
+            rig.socket.clone(),
+            tap,
+        )
+        .unwrap();
+        McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+            signet: Some(config),
+        })
+        .unwrap()
+    }
+
+    fn issue_promoter_cert(
+        rig: &SignetRig,
+        principal: &str,
+        not_before: u64,
+        not_after: u64,
+    ) -> String {
+        let bytes = signet_cert::Cert::issue(
+            &rig.ca,
+            &signet_cert::CertRequest {
+                principal: principal.to_string(),
+                holder: rig.holder.verifying_key(),
+                not_before,
+                not_after,
+                act_classes: vec!["promote".to_string()],
+            },
+        )
+        .unwrap();
+        signet_format::hex_encode(&bytes)
+    }
+
+    fn propose_for_signet(srv: &mut McpServer) -> String {
+        let resp = call(
+            srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-1", "topic": "signet-gate",
+                "content": "signet attested finding", "generation": 3
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        resp["result"]["structuredContent"]["file"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn promote_call(
+        srv: &mut McpServer,
+        fname: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut args = serde_json::json!({
+            "repo": "repo_a", "file": fname, "to": "patterns.md",
+            "promoter": "pax", "evidence": "evidence/gate-run.txt"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        call(srv, "memory_promote", args)
+    }
+
+    #[test]
+    fn signet_promote_lands_with_principal_attestation() {
+        let fx = fixture();
+        let rig = signet_rig(&fx);
+        let mut srv = signet_server(&fx, &rig, None);
+        let fname = propose_for_signet(&mut srv);
+        let inbox_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+        let candidate = fs::read_to_string(&inbox_path).unwrap();
+        let stripped = crate::strip_proposal_hash_marker(&candidate);
+        let now = u64::try_from(now_epoch()).unwrap();
+        let cert_hex = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": cert_hex}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let att = &resp["result"]["structuredContent"]["attestation"];
+        // The cert principal is the promoter of record; the legacy
+        // git-identity / OS-user binding is replaced, not kept.
+        assert_eq!(att["principal"].as_str().unwrap(), "bloch-promoter");
+        assert_eq!(
+            att["cert_key_id"].as_str().unwrap(),
+            signet_format::hex_encode(&rig.holder.key_id())
+        );
+        assert!(att.get("git_identity").is_none(), "{att}");
+        assert!(att.get("os_user").is_none(), "{att}");
+        assert_eq!(att["hash_verified"], serde_json::json!(true));
+        let att_hex = att["signet_attestation"].as_str().unwrap().to_string();
+        let att_bytes = crate::signet::hex_decode_any(&att_hex).unwrap();
+        assert_eq!(
+            att["attestation_sha256"].as_str().unwrap(),
+            crate::content_sha256(&att_bytes)
+        );
+        // The embedded attestation verifies offline against the
+        // exact promoted bytes and this promotion's context.
+        let cert = signet_cert::Cert::parse_and_verify(
+            &crate::signet::hex_decode_any(&cert_hex).unwrap(),
+            &rig.ca.public(),
+        )
+        .unwrap();
+        let verified = signet_attest::Attestation::verify(
+            &att_bytes,
+            &cert,
+            stripped.as_bytes(),
+            &format!("bloch-promote:repo_a:{fname}"),
+            u64::try_from(now_epoch()).unwrap(),
+        );
+        assert!(verified.is_ok(), "{verified:?}");
+        let patterns =
+            fs::read_to_string(fx.repo_a.join(".ai").join("memory").join("patterns.md")).unwrap();
+        assert!(patterns.contains("signet attested finding"), "{patterns}");
+        assert!(patterns.contains("principal:bloch-promoter"), "{patterns}");
+        assert!(
+            patterns.contains(&format!("signet_attestation:{att_hex}")),
+            "{patterns}"
+        );
+        assert!(!inbox_path.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn signet_promote_refusals_leave_everything_untouched() {
+        let fx = fixture();
+        let rig = signet_rig(&fx);
+        let mut srv = signet_server(&fx, &rig, None);
+        let fname = propose_for_signet(&mut srv);
+        let inbox_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+        let patterns_path = fx.repo_a.join(".ai").join("memory").join("patterns.md");
+        let now = u64::try_from(now_epoch()).unwrap();
+
+        // (a) No certificate under a configured CA pin.
+        let resp = promote_call(&mut srv, &fname, serde_json::json!({}));
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("principal_cert_missing"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_path.exists());
+        assert!(!patterns_path.exists());
+
+        // (b) Expired certificate — refused by name.
+        let expired = issue_promoter_cert(&rig, "bloch-promoter", now - 7200, now - 3600);
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": expired}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("cert_expired"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_path.exists());
+        assert!(!patterns_path.exists());
+
+        // (c) Foreign-principal certificate — refused by name.
+        let foreign = issue_promoter_cert(&rig, "phlow-dispatcher", now - 60, now + 3600);
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": foreign}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("cert_wrong_principal"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_path.exists());
+        assert!(!patterns_path.exists());
+
+        // (d) The same candidate still promotes under a valid
+        // certificate: the refusals above were non-destructive.
+        let valid = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": valid}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let patterns = fs::read_to_string(&patterns_path).unwrap();
+        assert!(patterns.contains("signet attested finding"), "{patterns}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn signet_promote_owner_tap_switch() {
+        // The Owner-tap policy switch (default off; the underlying
+        // question is Owner-reserved). Configured here: promotions
+        // need the tap on top of a valid certificate.
+        let fx = fixture();
+        let rig = signet_rig(&fx);
+        let mut srv = signet_server(&fx, &rig, Some("tap-test-7".to_string()));
+        let fname = propose_for_signet(&mut srv);
+        let inbox_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+        let now = u64::try_from(now_epoch()).unwrap();
+        let cert = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
+
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": cert}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("owner_tap_required"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_path.exists());
+
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": cert, "owner_tap": "tap-wrong"}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("owner_tap_invalid"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_path.exists());
+
+        let resp = promote_call(
+            &mut srv,
+            &fname,
+            serde_json::json!({"principal_cert": cert, "owner_tap": "tap-test-7"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
     #[test]
     fn lessons_search_sfw_restricted_lesson_visible_to_general() {
         let fx = fixture();
@@ -3130,6 +3522,7 @@ evidence: cap control fixture
             policy_path: None,
             outcomes_path: Some(base.join("outcomes.jsonl")),
             roots: vec![repo],
+            signet: None,
         })
         .unwrap();
         // The index now holds the file whole, past the former cap.

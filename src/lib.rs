@@ -74,6 +74,7 @@ pub mod outcome;
 pub mod roadmap;
 /// MCP server (v0.3, SPEC §8): fleet memory/roadmap/lessons over stdio.
 pub mod server;
+pub mod signet;
 
 pub use roadmap::*;
 
@@ -2912,8 +2913,16 @@ pub(crate) enum McpRefusal {
     LeaseRequired(String),
     #[refusal(code = "outcomes_not_configured")]
     OutcomesNotConfigured(String),
+    #[refusal(code = "owner_tap_invalid")]
+    OwnerTapInvalid(String),
+    #[refusal(code = "owner_tap_required")]
+    OwnerTapRequired(String),
     #[refusal(code = "payload_too_large")]
     PayloadTooLarge(String),
+    #[refusal(code = "principal_cert_malformed")]
+    PrincipalCertMalformed(String),
+    #[refusal(code = "principal_cert_missing")]
+    PrincipalCertMissing(String),
     #[refusal(code = "private_memory_refused")]
     PrivateMemoryRefused(String),
     #[refusal(code = "promote_failed")]
@@ -2936,6 +2945,10 @@ pub(crate) enum McpRefusal {
     RepoNotFound(String),
     #[refusal(code = "roadmap_not_found")]
     RoadmapNotFound(String),
+    #[refusal(code = "signet_not_configured")]
+    SignetNotConfigured(String),
+    #[refusal(code = "signetd_unreachable")]
+    SignetdUnreachable(String),
     #[refusal(code = "stale_generation")]
     StaleGeneration(String),
     #[refusal(code = "suspected_duplicate")]

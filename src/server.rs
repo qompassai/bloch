@@ -33,9 +33,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
-    attempt_history, decide_content_label, label_frontmatter, now_epoch, parse_label_frontmatter,
-    read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt,
-    TaskStatus,
+    attempt_history, decide_content_label, label_frontmatter, missing_birth_labels, now_epoch,
+    parse_label_frontmatter, read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp,
+    Lane, LiveAttempt, TaskStatus,
 };
 use crate::{
     content_sha256, memory_inbox, memory_promote, run_git, stamp_proposal_hash,
@@ -175,7 +175,9 @@ pub struct ServerConfig {
     pub roots: Vec<PathBuf>,
     /// Signet identity arm for `memory_promote` (bloch x signet
     /// integration, 2026-12-02): pinned CA + signetd socket +
-    /// Owner-tap switch. `None` = legacy git-identity attestation.
+    /// Owner-tap switch (tap scoped to cross-lane and
+    /// reclassification promotions, Owner ruling 2026-12-02).
+    /// `None` = legacy git-identity attestation.
     pub signet: Option<crate::signet::SignetConfig>,
 }
 
@@ -868,7 +870,7 @@ mod tools {
         annotations = write()
     )]
         MemoryPropose,
-        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate.
+        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate for cross-lane and reclassification promotions (Owner ruling 2026-12-02); same-lane promotions require no tap.
         #[tool(
         name = "memory_promote",
         schema = obj(json!({
@@ -880,7 +882,7 @@ mod tools {
                 "reclassify_to": e("Reclassify to.", vec!["sfw", "nsfw"]),
                 "reclassify_evidence": s("Evidence (required with reclassify_to)."),
                 "principal_cert": s("Hex signetcert/1 principal certificate (principal bloch-promoter). Required when the server pins a signet CA; refused on an unconfigured server."),
-                "owner_tap": s("Per-act Owner tap; required only when the server configures a tap code.")
+                "owner_tap": s("Per-act Owner tap; required only when the server configures a tap code, and then only for cross-lane or reclassification promotions.")
             }), vec!["repo", "file", "to", "promoter", "evidence"]),
         annotations = write()
     )]
@@ -1454,6 +1456,22 @@ impl McpServer {
             proposed_hash = verified_hash.clone();
             promoted_hash = verified_hash;
             let stamp = parse_label_frontmatter(&final_content, repo.lane);
+            // Owner-tap scope (Owner ruling 2026-12-02): the tap
+            // binds cross-lane promotions and reclassification
+            // promotions only. Lane movement is read from the
+            // candidate's OWN declared origin lane: the parser
+            // above falls back to the target repo's lane when the
+            // candidate carries no parseable origin_lane, which
+            // would make indeterminate movement read as same-lane
+            // by construction — so an origin the birth-metadata
+            // scan (same 24-line window) cannot find fails closed
+            // to cross-lane. The reclassification branch above
+            // re-stamps the origin from the original parse, but a
+            // declared reclassification is tap-scoped on its own,
+            // so the fail-closed direction holds either way.
+            let reclassification = arg_str(args, "reclassify_to").is_some();
+            let origin_carried = !missing_birth_labels(&final_content).contains(&"origin_lane");
+            let cross_lane = !origin_carried || stamp.origin_lane != repo.lane;
             let facts = crate::signet::PromotionFacts {
                 origin_lane: stamp.origin_lane.as_str().to_string(),
                 content_label: match stamp.content_label {
@@ -1464,6 +1482,8 @@ impl McpServer {
                     Lane::General => signet_policy::RepoSide::General,
                     Lane::Restricted => signet_policy::RepoSide::Restricted,
                 },
+                cross_lane,
+                reclassification,
             };
             let context = format!("bloch-promote:{}:{}", repo.name, file);
             let now = u64::try_from(now_epoch()).unwrap_or(0);
@@ -3405,20 +3425,20 @@ mod tests {
     }
 
     #[test]
-    fn signet_promote_owner_tap_switch() {
-        // The Owner-tap policy switch (default off; the underlying
-        // question is Owner-reserved). Configured here: promotions
-        // need the tap on top of a valid certificate.
+    fn signet_promote_owner_tap_not_required_same_lane() {
+        // Owner ruling 2026-12-02: the per-act Owner tap is
+        // required ONLY for cross-lane and reclassification
+        // promotions. This promotion is same-lane (a general-origin
+        // candidate promoted into the general repo that holds it):
+        // with a tap code configured it lands on certificate +
+        // decide() alone, no tap presented. (The pre-ruling
+        // all-or-nothing switch refused this exact call with
+        // owner_tap_required; the refusal-side scope controls are
+        // the two tests below and the signet unit gates.)
         let fx = fixture();
         let rig = signet_rig(&fx);
         let mut srv = signet_server(&fx, &rig, Some("tap-test-7".to_string()));
         let fname = propose_for_signet(&mut srv);
-        let inbox_path = fx
-            .repo_a
-            .join(".ai")
-            .join("memory")
-            .join("inbox")
-            .join(&fname);
         let now = u64::try_from(now_epoch()).unwrap();
         let cert = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
 
@@ -3427,6 +3447,145 @@ mod tests {
             &fname,
             serde_json::json!({"principal_cert": cert}),
         );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let patterns =
+            fs::read_to_string(fx.repo_a.join(".ai").join("memory").join("patterns.md")).unwrap();
+        assert!(patterns.contains("signet attested finding"), "{patterns}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn signet_promote_owner_tap_required_cross_lane() {
+        // Positive control on identical bytes: one candidate is
+        // proposed (general origin) and its exact bytes are placed
+        // in both repos' inboxes. Into the general repo the same
+        // bytes are a same-lane promotion (previous test: lands
+        // with no tap); into the restricted repo they cross the
+        // lane wall, so the tap binds: absent refuses
+        // owner_tap_required, wrong refuses owner_tap_invalid,
+        // the configured tap lands — refusals first, each leaving
+        // the candidate in the inbox and no target file created.
+        let fx = fixture();
+        let rig = signet_rig(&fx);
+        let mut srv = signet_server(&fx, &rig, Some("tap-test-7".to_string()));
+        let fname = propose_for_signet(&mut srv);
+        let bytes = fs::read(
+            fx.repo_a
+                .join(".ai")
+                .join("memory")
+                .join("inbox")
+                .join(&fname),
+        )
+        .unwrap();
+        let inbox_b_path = fx
+            .repo_b
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+        fs::write(&inbox_b_path, &bytes).unwrap();
+        fs::create_dir_all(fx.repo_b.join("evidence")).unwrap();
+        fs::write(
+            fx.repo_b.join("evidence").join("gate-run.txt"),
+            "gate evidence",
+        )
+        .unwrap();
+        let patterns_b = fx.repo_b.join(".ai").join("memory").join("patterns.md");
+        let now = u64::try_from(now_epoch()).unwrap();
+        let cert = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
+        let promote_b = |srv: &mut McpServer, extra: serde_json::Value| {
+            let mut args = serde_json::json!({
+                "repo": "repo_b", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call(srv, "memory_promote", args)
+        };
+
+        let resp = promote_b(&mut srv, serde_json::json!({"principal_cert": cert}));
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("owner_tap_required"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b_path.exists());
+        assert!(!patterns_b.exists());
+
+        let resp = promote_b(
+            &mut srv,
+            serde_json::json!({"principal_cert": cert, "owner_tap": "tap-wrong"}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("owner_tap_invalid"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b_path.exists());
+        assert!(!patterns_b.exists());
+
+        let resp = promote_b(
+            &mut srv,
+            serde_json::json!({"principal_cert": cert, "owner_tap": "tap-test-7"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let patterns = fs::read_to_string(&patterns_b).unwrap();
+        assert!(patterns.contains("signet attested finding"), "{patterns}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn signet_promote_owner_tap_required_reclassification() {
+        // A reclassification promotion is tap-scoped on its own,
+        // even same-lane: this candidate is restricted-origin nsfw
+        // promoted inside the restricted repo with
+        // reclassify_to=sfw — the canonical gated act. No tap
+        // refuses owner_tap_required, a wrong tap refuses
+        // owner_tap_invalid, the configured tap lands it under its
+        // new label. (The reclassification branch rewrites and
+        // re-stamps the candidate before the signet arm runs — the
+        // pre-existing gate order — so each attempt re-declares
+        // the reclassification on the current bytes; the refusals
+        // land nothing in the target file.)
+        let fx = fixture();
+        let rig = signet_rig(&fx);
+        let mut srv = signet_server(&fx, &rig, Some("tap-test-7".to_string()));
+        fs::create_dir_all(fx.repo_b.join("evidence")).unwrap();
+        fs::write(
+            fx.repo_b.join("evidence").join("gate-run.txt"),
+            "gate evidence",
+        )
+        .unwrap();
+        let fname = "1700000009-worker-1-reclass.md";
+        let candidate = crate::stamp_proposal_hash(
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: unit test fixture\n---\n<!-- bloch:proposer worker-1 -->\nnsfw finding awaiting reclassification",
+        );
+        let inbox_path = fx
+            .repo_b
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(fname);
+        fs::write(&inbox_path, candidate).unwrap();
+        let lessons_b = fx.repo_b.join(".ai").join("memory").join("lessons.md");
+        let now = u64::try_from(now_epoch()).unwrap();
+        let cert = issue_promoter_cert(&rig, "bloch-promoter", now - 60, now + 3600);
+        let promote_reclass = |srv: &mut McpServer, extra: serde_json::Value| {
+            let mut args = serde_json::json!({
+                "repo": "repo_b", "file": fname, "to": "lessons.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt",
+                "reclassify_to": "sfw", "reclassify_evidence": "evidence/gate-run.txt"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call(srv, "memory_promote", args)
+        };
+
+        let resp = promote_reclass(&mut srv, serde_json::json!({"principal_cert": cert}));
         assert!(is_error(&resp), "{}", result_text(&resp));
         assert!(
             result_text(&resp).contains("owner_tap_required"),
@@ -3434,10 +3593,12 @@ mod tests {
             result_text(&resp)
         );
         assert!(inbox_path.exists());
+        assert!(!fs::read_to_string(&lessons_b)
+            .unwrap()
+            .contains("nsfw finding awaiting reclassification"));
 
-        let resp = promote_call(
+        let resp = promote_reclass(
             &mut srv,
-            &fname,
             serde_json::json!({"principal_cert": cert, "owner_tap": "tap-wrong"}),
         );
         assert!(is_error(&resp), "{}", result_text(&resp));
@@ -3447,13 +3608,20 @@ mod tests {
             result_text(&resp)
         );
         assert!(inbox_path.exists());
+        assert!(!fs::read_to_string(&lessons_b)
+            .unwrap()
+            .contains("nsfw finding awaiting reclassification"));
 
-        let resp = promote_call(
+        let resp = promote_reclass(
             &mut srv,
-            &fname,
             serde_json::json!({"principal_cert": cert, "owner_tap": "tap-test-7"}),
         );
         assert!(!is_error(&resp), "{}", result_text(&resp));
+        let lessons = fs::read_to_string(&lessons_b).unwrap();
+        assert!(
+            lessons.contains("nsfw finding awaiting reclassification"),
+            "{lessons}"
+        );
         let _ = fs::remove_dir_all(&fx.base);
     }
 

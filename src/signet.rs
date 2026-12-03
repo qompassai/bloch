@@ -37,15 +37,21 @@
 //! previously recorded stamps stay valid under their original
 //! terms; nothing is re-attested retroactively.
 //!
-//! Owner tap (OPEN QUESTION, Owner-reserved 2026-12-02): whether
-//! promote-class acts should additionally require a per-act Owner
-//! tap on top of a valid certificate is NOT decided here. The tap
-//! is built as a policy switch — `owner_tap_code` in the server
-//! configuration, default unset (current posture: certificate +
-//! `decide()` suffices). When a code is configured, signet-armed
-//! promotions must present it as the `owner_tap` argument or
-//! refuse (`owner_tap_required` / `owner_tap_invalid`). How a tap
-//! would be issued is the Owner's call, not this module's.
+//! Owner tap (Owner ruling 2026-12-02 19:20 PT): a per-act Owner
+//! tap on top of a valid certificate is required ONLY for
+//! promotions that cross the lane wall or reclassify content —
+//! the promotion classes that are gated Owner acts under Bloch
+//! law. Same-lane, non-reclassifying promotions proceed on
+//! certificate + `decide()` alone. The tap rides as a policy
+//! switch — `owner_tap_code` in the server configuration, default
+//! unset (tap off). When a code is configured, a tap-scoped
+//! promotion must present it as the `owner_tap` argument or
+//! refuse (`owner_tap_required` / `owner_tap_invalid`); a tap
+//! presented for an out-of-scope promotion is not consulted.
+//! Scope is carried per promotion in `PromotionFacts` and fails
+//! closed: lane movement that cannot be determined from the
+//! candidate's own frontmatter is treated as cross-lane. How a
+//! tap is issued is the Owner's call, not this module's.
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -144,7 +150,8 @@ impl SignetConfig {
 
 /// The label facts of one promotion, as presented to `decide()`
 /// and to signetd: the candidate's birth origin lane, its
-/// effective content label, and the target repo's side.
+/// effective content label, and the target repo's side — plus
+/// the promotion's Owner-tap scope under the 2026-12-02 ruling.
 #[derive(Debug, Clone)]
 pub struct PromotionFacts {
     /// Candidate's stamped origin lane (`general` | `restricted`).
@@ -153,6 +160,30 @@ pub struct PromotionFacts {
     pub content_label: ContentLabel,
     /// Target repo side under the lane wall.
     pub target: RepoSide,
+    /// The promotion moves content across the lane wall: the
+    /// candidate's declared origin lane differs from the target
+    /// repo's lane — or the origin lane cannot be determined
+    /// from the candidate's own frontmatter, which fails closed
+    /// to a crossing (the frontmatter parser's fallback to the
+    /// target lane must never make indeterminate movement read
+    /// as same-lane).
+    pub cross_lane: bool,
+    /// The promotion reclassifies the candidate's content label:
+    /// the promote call declares `reclassify_to`. (An nsfw→sfw
+    /// reclassification is the canonical case — a gated Owner
+    /// act under Bloch law.)
+    pub reclassification: bool,
+}
+
+impl PromotionFacts {
+    /// Whether this promotion requires the per-act Owner tap
+    /// (Owner ruling 2026-12-02): cross-lane promotions and
+    /// reclassification promotions only. Every other promotion
+    /// proceeds on certificate + `decide()` alone.
+    #[must_use]
+    pub fn requires_owner_tap(&self) -> bool {
+        self.cross_lane || self.reclassification
+    }
 }
 
 /// A verified signet promotion attestation: everything the
@@ -258,7 +289,9 @@ pub fn verify_returned_attestation(
 ///
 /// 1. the presented certificate verifies against the pinned CA
 ///    and authorizes for `bloch-promoter` / `promote` at `now`;
-/// 2. the Owner-tap switch, when configured, is satisfied;
+/// 2. the Owner-tap switch, when configured AND the promotion
+///    is tap-scoped (cross-lane or reclassification — see
+///    `PromotionFacts::requires_owner_tap`), is satisfied;
 /// 3. `signet_policy::decide()` allows the promotion on the
 ///    candidate's true label facts (WHETHER — signet supplies
 ///    only WHO);
@@ -280,21 +313,28 @@ pub fn obtain_promotion_attestation(
 ) -> Result<PromotionAttestation, String> {
     let cert = check_promoter_cert(config, cert_bytes, now)?;
 
-    // Owner-tap policy switch (default off — see module docs; the
-    // underlying question is Owner-reserved).
-    if let Some(expected) = &config.owner_tap_code {
-        match owner_tap {
-            None => {
-                return Err(String::from(McpRefusal::OwnerTapRequired(
-                    "this server requires a per-act Owner tap for signet promotions".to_string(),
-                )));
+    // Owner-tap policy switch (default off — see module docs).
+    // Ruled scope (Owner, 2026-12-02): the tap binds only
+    // promotions that cross the lane wall or reclassify content;
+    // a same-lane, non-reclassifying promotion proceeds on the
+    // certificate + decide() alone, and a tap presented for one
+    // is not consulted.
+    if facts.requires_owner_tap() {
+        if let Some(expected) = &config.owner_tap_code {
+            match owner_tap {
+                None => {
+                    return Err(String::from(McpRefusal::OwnerTapRequired(
+                        "this promotion is cross-lane or a reclassification and requires a per-act Owner tap"
+                            .to_string(),
+                    )));
+                }
+                Some(presented) if presented != expected => {
+                    return Err(String::from(McpRefusal::OwnerTapInvalid(
+                        "the presented Owner tap does not match the configured tap".to_string(),
+                    )));
+                }
+                Some(_) => {}
             }
-            Some(presented) if presented != expected => {
-                return Err(String::from(McpRefusal::OwnerTapInvalid(
-                    "the presented Owner tap does not match the configured tap".to_string(),
-                )));
-            }
-            Some(_) => {}
         }
     }
 
@@ -582,5 +622,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("attestation_verdict_mismatch"), "{err}");
+    }
+
+    fn config_with_tap(ca: &CaKeypair, code: &str) -> SignetConfig {
+        SignetConfig::from_parts(
+            &hex_encode(ca.public().as_bytes()),
+            PathBuf::from("/nonexistent/signetd.sock"),
+            Some(code.to_string()),
+        )
+        .unwrap()
+    }
+
+    fn scoped_facts(cross_lane: bool, reclassification: bool) -> PromotionFacts {
+        PromotionFacts {
+            origin_lane: "general".to_string(),
+            content_label: ContentLabel::Sfw,
+            target: RepoSide::General,
+            cross_lane,
+            reclassification,
+        }
+    }
+
+    #[test]
+    fn owner_tap_scope_truth_table() {
+        // Owner ruling 2026-12-02: the tap is required for
+        // cross-lane and reclassification promotions only.
+        assert!(!scoped_facts(false, false).requires_owner_tap());
+        assert!(scoped_facts(true, false).requires_owner_tap());
+        assert!(scoped_facts(false, true).requires_owner_tap());
+        assert!(scoped_facts(true, true).requires_owner_tap());
+    }
+
+    #[test]
+    fn tap_scope_gates_before_the_daemon_call() {
+        // Positive control at the arm level, tap code configured:
+        // a cross-lane promotion with no tap refuses
+        // owner_tap_required and a reclassification with a wrong
+        // tap refuses owner_tap_invalid — both before decide()
+        // and before the (nonexistent) daemon socket is touched —
+        // while a same-lane, non-reclassifying promotion on the
+        // same configuration passes the tap step entirely (with
+        // no tap, and with a wrong one: out of scope, it is not
+        // consulted) and fails only at the daemon call.
+        let ca = CaKeypair::generate();
+        let holder = HolderKey::generate();
+        let bytes = issue(&ca, &holder, PROMOTER_PRINCIPAL, NOW - 60, NOW + 3600);
+        let config = config_with_tap(&ca, "tap-unit-1");
+        let err = obtain_promotion_attestation(
+            &config,
+            &bytes,
+            b"candidate bytes",
+            "bloch-promote:repo_a:file.md",
+            &scoped_facts(true, false),
+            None,
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("owner_tap_required"), "{err}");
+        let err = obtain_promotion_attestation(
+            &config,
+            &bytes,
+            b"candidate bytes",
+            "bloch-promote:repo_a:file.md",
+            &scoped_facts(false, true),
+            Some("tap-wrong"),
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("owner_tap_invalid"), "{err}");
+        for presented in [None, Some("tap-wrong")] {
+            let err = obtain_promotion_attestation(
+                &config,
+                &bytes,
+                b"candidate bytes",
+                "bloch-promote:repo_a:file.md",
+                &scoped_facts(false, false),
+                presented,
+                NOW,
+            )
+            .unwrap_err();
+            assert!(err.contains("signetd_unreachable"), "{err}");
+        }
     }
 }

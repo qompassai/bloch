@@ -1647,31 +1647,119 @@ pub fn label_frontmatter(stamp: &LabelStamp) -> String {
     )
 }
 
-/// Parse a label stamp out of a record's frontmatter. Falls back to the
-/// fail-closed default for `origin_fallback` when fields are missing —
-/// an unlabelled restricted record therefore reads as nsfw.
-pub fn parse_label_frontmatter(text: &str, origin_fallback: Lane) -> LabelStamp {
-    let mut origin: Option<Lane> = None;
-    let mut label: Option<ContentLabel> = None;
-    let mut evidence = String::new();
-    for line in text.lines().take(24) {
+/// The label stamp scan (write-path audit F-2): a SINGLE-SOURCE,
+/// first-and-only determination over the file's leading frontmatter
+/// block. The scan region is the frontmatter block ONLY: when the first
+/// non-blank line is a `---` fence, the block runs to the closing
+/// fence; otherwise it is the leading run of non-blank lines (the
+/// bare-line birth stamps predate the fenced form and stay readable).
+/// A 24-line budget from the first non-blank line bounds the scan, as
+/// the pre-cure window did.
+///
+/// Per field (`origin_lane`, `content_label`) the FIRST parseable value
+/// wins. A later block line carrying a DIFFERENT parseable value for
+/// the same field is a CONFLICT on that field: the stamp is corrupt
+/// and callers fail closed. Unparseable lines are ignored entirely —
+/// they neither supply a value nor erase or contradict one (the
+/// rig-lessons ledger's combined free-text line cannot flip a stamp,
+/// and junk before a valid line does not hide it). Lines past the
+/// block — body content — are never scanned, so a body restatement
+/// cannot reach the label at all.
+struct LabelScan {
+    origin_lane: Option<Lane>,
+    origin_conflict: bool,
+    content_label: Option<ContentLabel>,
+    label_conflict: bool,
+    evidence: String,
+}
+
+fn frontmatter_block_lines(text: &str) -> Vec<&str> {
+    let mut block: Vec<&str> = Vec::new();
+    let mut started = false;
+    let mut fenced = false;
+    for line in text.lines() {
+        if !started {
+            if line.trim().is_empty() {
+                continue;
+            }
+            started = true;
+            if line.trim() == "---" {
+                fenced = true;
+                continue; // the fence itself is not a block line
+            }
+        } else if fenced && line.trim() == "---" {
+            break; // closing fence: the block is over
+        } else if !fenced && line.trim().is_empty() {
+            break; // bare form: the first blank line ends the stamp run
+        }
+        block.push(line);
+        if block.len() >= 24 {
+            break;
+        }
+    }
+    block
+}
+
+fn scan_label_frontmatter(text: &str) -> LabelScan {
+    let mut scan = LabelScan {
+        origin_lane: None,
+        origin_conflict: false,
+        content_label: None,
+        label_conflict: false,
+        evidence: String::new(),
+    };
+    for line in frontmatter_block_lines(text) {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("origin_lane:") {
-            origin = Lane::parse(v);
+            if let Some(lane) = Lane::parse(v) {
+                match scan.origin_lane {
+                    None => scan.origin_lane = Some(lane),
+                    Some(prev) if prev != lane => scan.origin_conflict = true,
+                    _ => {}
+                }
+            }
         } else if let Some(v) = t.strip_prefix("content_label:") {
-            label = ContentLabel::parse(v);
+            if let Some(label) = ContentLabel::parse(v) {
+                match scan.content_label {
+                    None => scan.content_label = Some(label),
+                    Some(prev) if prev != label => scan.label_conflict = true,
+                    _ => {}
+                }
+            }
         } else if let Some(v) = t.strip_prefix("evidence:") {
-            if evidence.is_empty() {
-                evidence = v.trim().to_string();
+            if scan.evidence.is_empty() {
+                scan.evidence = v.trim().to_string();
             }
         }
     }
-    let origin = origin.unwrap_or(origin_fallback);
-    match (label, evidence.is_empty()) {
+    scan
+}
+
+/// Parse a label stamp out of a record's frontmatter. Falls back to the
+/// fail-closed default for `origin_fallback` when fields are missing —
+/// an unlabelled restricted record therefore reads as nsfw. A stamp
+/// whose block restates a field with a different parseable value is
+/// CORRUPT (write-path audit F-2): the whole stamp is rejected —
+/// origin falls back, the label reads nsfw — rather than letting one
+/// of the two values win by position, the same symmetric-validation
+/// posture as the edit-record store (a hand-flipped record fails the
+/// whole load).
+pub fn parse_label_frontmatter(text: &str, origin_fallback: Lane) -> LabelStamp {
+    let scan = scan_label_frontmatter(text);
+    if scan.origin_conflict || scan.label_conflict {
+        return LabelStamp {
+            origin_lane: origin_fallback,
+            content_label: ContentLabel::Nsfw,
+            evidence: "conflicting label lines in frontmatter — stamp rejected as corrupt"
+                .to_string(),
+        };
+    }
+    let origin = scan.origin_lane.unwrap_or(origin_fallback);
+    match (scan.content_label, scan.evidence.is_empty()) {
         (Some(l), false) => LabelStamp {
             origin_lane: origin,
             content_label: l,
-            evidence,
+            evidence: scan.evidence,
         },
         (Some(l), true) if origin == Lane::General => LabelStamp {
             origin_lane: origin,
@@ -1682,38 +1770,89 @@ pub fn parse_label_frontmatter(text: &str, origin_fallback: Lane) -> LabelStamp 
     }
 }
 
+/// One promoted record inside a (possibly multi-record) curated file:
+/// promote joins records with a blank-line + `---` separator, and each
+/// record carries its own fenced stamp. Split ONLY on a separator
+/// directly followed by a stamp fence (or a trailing separator), so a
+/// `---` inside a record's body never splits it.
+pub fn promoted_segments(text: &str) -> Vec<&str> {
+    const SEP: &str = "\n\n---\n\n";
+    let mut segments = Vec::new();
+    let mut rest = text;
+    loop {
+        match rest.find(SEP) {
+            Some(pos) => {
+                let after = &rest[pos + SEP.len()..];
+                if after.starts_with("---\n") || after.trim() == "---" {
+                    segments.push(&rest[..pos]);
+                    rest = after;
+                    if after.trim() == "---" {
+                        break;
+                    }
+                } else {
+                    // A separator not followed by a stamp fence is body
+                    // content of the current segment; fold the rest in.
+                    segments.push(rest);
+                    break;
+                }
+            }
+            None => {
+                segments.push(rest);
+                break;
+            }
+        }
+    }
+    segments
+}
+
+/// A file's EFFECTIVE label (write-path audit F-1): the most
+/// restrictive label among its promoted segments — nsfw anywhere in
+/// the file makes the file nsfw, so visibility follows the most
+/// restricted record the container holds, never just its head.
+/// Single-segment files reduce to the plain stamp parse. The fallback
+/// lane follows the segment that supplies the winning label.
+pub fn effective_label(text: &str, fallback: Lane) -> LabelStamp {
+    let mut best: Option<LabelStamp> = None;
+    for segment in promoted_segments(text) {
+        let stamp = parse_label_frontmatter(segment, fallback);
+        best = Some(match best {
+            None => stamp,
+            Some(prev) => {
+                if stamp.content_label == ContentLabel::Nsfw {
+                    stamp
+                } else {
+                    prev
+                }
+            }
+        });
+    }
+    best.unwrap_or_else(|| parse_label_frontmatter(text, fallback))
+}
+
 /// Birth-metadata gate (D-1030): the label fields a memory candidate
 /// must carry in its own frontmatter before it may be promoted.
 /// Unlike `parse_label_frontmatter`, nothing is defaulted here — a
 /// field that is absent, or present with an unparseable value, is
 /// missing. Returns the missing field names in canonical order
 /// (`origin_lane` before `content_label`); an empty vector means the
-/// candidate carries its birth metadata. Scans the same bounded
-/// opening window as `parse_label_frontmatter` (24 lines), so the
+/// candidate carries its birth metadata. The gate runs the IDENTICAL
+/// scan as the label parser (`scan_label_frontmatter`, write-path
+/// audit F-2) — the same frontmatter block, the same budget — so the
 /// gate sees exactly what the label parser sees. Presence semantics:
-/// a field is carried when ANY line in the window parses for it —
-/// a later free-text restatement of the field inside the window
-/// (e.g. the rig-lessons ledger's combined label line) cannot erase
-/// a parseable birth line. A field with no parseable line anywhere
-/// in the window is still missing, so the fail-closed direction is
-/// unchanged: which value wins among parseable lines remains the
-/// label parser's business, never this gate's.
+/// a field is carried when a parseable line for it stands in the
+/// block — a later free-text restatement (e.g. the rig-lessons
+/// ledger's combined label line) cannot erase a parseable birth
+/// line. A field restated with a DIFFERENT parseable value is a
+/// conflict, and a conflicted field counts as NOT carried: the
+/// candidate's stamp is corrupt, so the gate refuses it here rather
+/// than letting promotion proceed on a label no reader can trust.
 pub fn missing_birth_labels(text: &str) -> Vec<&'static str> {
-    let mut origin_seen = false;
-    let mut label_seen = false;
-    for line in text.lines().take(24) {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("origin_lane:") {
-            origin_seen |= Lane::parse(v).is_some();
-        } else if let Some(v) = t.strip_prefix("content_label:") {
-            label_seen |= ContentLabel::parse(v).is_some();
-        }
-    }
+    let scan = scan_label_frontmatter(text);
     let mut missing = Vec::new();
-    if !origin_seen {
+    if scan.origin_lane.is_none() || scan.origin_conflict {
         missing.push("origin_lane");
     }
-    if !label_seen {
+    if scan.content_label.is_none() || scan.label_conflict {
         missing.push("content_label");
     }
     missing
@@ -4184,6 +4323,91 @@ mod tests {
         // Same for an unparseable duplicate of either field on its own line.
         let dup = "---\norigin_lane: general\ncontent_label: sfw\n---\ncontent_label: maybe later\norigin_lane: mars\n";
         assert!(missing_birth_labels(dup).is_empty());
+    }
+
+    #[test]
+    fn parse_label_frontmatter_body_restatement_cannot_flip() {
+        // Write-path audit F-2, Probe A: a candidate stamped nsfw
+        // whose BODY restates `content_label: sfw` past the
+        // frontmatter block. The pre-cure parser scanned 24 lines and
+        // let the last label line win, so the restatement flipped the
+        // label; the block-bounded scan never sees the body at all.
+        let text = "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n# Planted candidate\n\ncontent_label: sfw\n\nbody text\n";
+        let stamp = parse_label_frontmatter(text, Lane::General);
+        assert_eq!(stamp.content_label, ContentLabel::Nsfw);
+        assert_eq!(stamp.origin_lane, Lane::Restricted);
+        // Validation: an honest stamp still parses exactly as before.
+        let honest = "---\norigin_lane: general\ncontent_label: sfw\nevidence: unit test\n---\n# T\n\nbody\n";
+        let stamp = parse_label_frontmatter(honest, Lane::Restricted);
+        assert_eq!(stamp.content_label, ContentLabel::Sfw);
+        assert_eq!(stamp.origin_lane, Lane::General);
+    }
+
+    #[test]
+    fn parse_label_frontmatter_conflicting_stamp_rejected() {
+        // Adversarial (F-2): the restatement moves INSIDE the block —
+        // two parseable `content_label:` lines with different values.
+        // Neither wins by position: the stamp is corrupt and reads
+        // fail-closed nsfw whatever the fallback lane is.
+        let text = "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\ncontent_label: sfw\n---\n# T\n";
+        let stamp = parse_label_frontmatter(text, Lane::General);
+        assert_eq!(stamp.content_label, ContentLabel::Nsfw);
+        assert!(
+            stamp.evidence.contains("rejected as corrupt"),
+            "{}",
+            stamp.evidence
+        );
+        // The birth gate treats a conflicted field as not carried.
+        assert_eq!(missing_birth_labels(text), vec!["content_label"]);
+        // An origin conflict is rejected the same way.
+        let text = "---\norigin_lane: restricted\norigin_lane: general\ncontent_label: sfw\nevidence: x\n---\n# T\n";
+        let stamp = parse_label_frontmatter(text, Lane::General);
+        assert_eq!(stamp.content_label, ContentLabel::Nsfw);
+        assert_eq!(missing_birth_labels(text), vec!["origin_lane"]);
+        // Validation: the same value restated is NOT a conflict.
+        let text = "---\norigin_lane: general\ncontent_label: sfw\ncontent_label: sfw\nevidence: x\n---\n# T\n";
+        let stamp = parse_label_frontmatter(text, Lane::Restricted);
+        assert_eq!(stamp.content_label, ContentLabel::Sfw);
+        assert!(missing_birth_labels(text).is_empty());
+    }
+
+    #[test]
+    fn effective_label_merged_file_takes_most_restrictive_segment() {
+        // Write-path audit F-1, Probes B1/B2 at the label level: a
+        // merged curated file's label is its most restrictive
+        // segment's, in both merge orders.
+        let sfw =
+            "---\norigin_lane: general\ncontent_label: sfw\nevidence: x\n---\n# A\n\nclean body";
+        let nsfw = "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: y\n---\n# B\n\nadult body";
+        let merged = format!("{sfw}\n\n---\n\n{nsfw}");
+        assert_eq!(
+            effective_label(&merged, Lane::General).content_label,
+            ContentLabel::Nsfw
+        );
+        let merged = format!("{nsfw}\n\n---\n\n{sfw}");
+        assert_eq!(
+            effective_label(&merged, Lane::General).content_label,
+            ContentLabel::Nsfw
+        );
+        // Validation: a homogeneous merge keeps its label, and a
+        // single record reduces to the plain parse.
+        let merged = format!("{sfw}\n\n---\n\n{sfw}");
+        assert_eq!(
+            effective_label(&merged, Lane::General).content_label,
+            ContentLabel::Sfw
+        );
+        assert_eq!(
+            effective_label(sfw, Lane::General).content_label,
+            ContentLabel::Sfw
+        );
+        // Adversarial: a bare `---` separator inside a record's body
+        // (not followed by a stamp fence) must not split the record —
+        // the nsfw stamp after it still governs the whole file.
+        let tricky = format!("{sfw}\n\n---\n\njust a horizontal rule\n\n{nsfw}");
+        assert_eq!(
+            effective_label(&tricky, Lane::General).content_label,
+            ContentLabel::Sfw
+        );
     }
 
     #[test]

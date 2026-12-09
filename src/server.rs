@@ -31,6 +31,7 @@ use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
+use crate::editrecord::{EditRecordInput, EditRecordStore};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
     attempt_history, decide_content_label, label_frontmatter, missing_birth_labels, now_epoch,
@@ -171,6 +172,10 @@ pub struct ServerConfig {
     pub policy_path: Option<PathBuf>,
     /// Outcome store (BL-1): append-only JSONL of fleet outcome records.
     pub outcomes_path: Option<PathBuf>,
+    /// Edit-record store (NEW-1, storey 1): one JSON document of
+    /// governed, model-facing fact records. Its origin lane is the
+    /// lane of the first registered root (the server's home repo).
+    pub edit_records_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
     /// Signet identity arm for `memory_promote` (bloch x signet
@@ -791,7 +796,7 @@ fn snippet(text: &str, tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tool surface (14 tools, annotations from birth)
+// Tool surface (19 tools, annotations from birth)
 // ---------------------------------------------------------------------------
 
 mod tools {
@@ -991,10 +996,63 @@ mod tools {
         annotations = read()
     )]
         OutcomeList,
+        /// Write. Add a governed, model-facing fact record to the edit-record store (NEW-1, storey 1). The label is decided at write under bloch law from the claim + evidence; a record whose decided label is nsfw is refused (nsfw_label_refused) — this build's store never holds one. Storey 1 only: no hidden-state keys, no embeddings, no logit access.
+        #[tool(
+        name = "editrecord_add",
+        schema = obj(json!({
+                "id": s("Record id (slug: lowercase ASCII, digits, '-' or '_')."),
+                "subjects": {"type": "array", "description": "Verbatim trigger strings (1-16); any one appearing in the match window fires the record.", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
+                "answer": s("The fact payload surfaced on a match."),
+                "source": s("Provenance: where this fact came from (required)."),
+                "content_label": e("Claimed label (decided with label_evidence).", vec!["sfw", "nsfw"]),
+                "label_evidence": s("Evidence for the claimed label.")
+            }), vec!["id", "subjects", "answer", "source"]),
+        annotations = write()
+    )]
+        EditrecordAdd,
+        /// Write. Replace an existing edit record's subjects, answer, provenance, and label (same write gate as editrecord_add). The creation stamp is preserved. An absent id is refused (editrecord_not_found), never silently inserted.
+        #[tool(
+        name = "editrecord_replace",
+        schema = obj(json!({
+                "id": s("Record id to replace."),
+                "subjects": {"type": "array", "description": "Verbatim trigger strings (1-16).", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
+                "answer": s("The corrected fact payload."),
+                "source": s("Provenance: where this fact came from (required)."),
+                "content_label": e("Claimed label (decided with label_evidence).", vec!["sfw", "nsfw"]),
+                "label_evidence": s("Evidence for the claimed label.")
+            }), vec!["id", "subjects", "answer", "source"]),
+        annotations = write()
+    )]
+        EditrecordReplace,
+        /// Write. Remove an edit record by id, returning what was removed. An absent id is refused (editrecord_not_found), never a silent no-op.
+        #[tool(
+        name = "editrecord_remove",
+        schema = obj(json!({
+                "id": s("Record id to remove.")
+            }), vec!["id"]),
+        annotations = write()
+    )]
+        EditrecordRemove,
+        /// Read. Every edit record, sorted by id. All stored records are sfw by the write gate, so no clearance filter applies.
+        #[tool(
+        name = "editrecord_list",
+        schema = obj(json!({}), vec![]),
+        annotations = read()
+    )]
+        EditrecordList,
+        /// Read. Verbatim-subject match over the trailing policy window of the supplied text (window length is a store policy constant, never a caller parameter). Returns each firing record with the subject that fired and its policy-rendered injection string. The store returns records; callers decide what to do with them.
+        #[tool(
+        name = "editrecord_match",
+        schema = obj(json!({
+                "text": s("Text to match against (the recent context window).")
+            }), vec!["text"]),
+        annotations = read()
+    )]
+        EditrecordMatch,
     }
 }
 
-/// The 14 tool definitions with full schemas and MCP annotations.
+/// The 19 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
     tools::Tool::definitions()
 }
@@ -1107,6 +1165,11 @@ impl McpServer {
             "roadmap_rollup" => self.tool_roadmap_rollup(args),
             "outcome_record" => self.tool_outcome_record(args),
             "outcome_list" => self.tool_outcome_list(args),
+            "editrecord_add" => self.tool_editrecord_add(args),
+            "editrecord_replace" => self.tool_editrecord_replace(args),
+            "editrecord_remove" => self.tool_editrecord_remove(args),
+            "editrecord_list" => self.tool_editrecord_list(args),
+            "editrecord_match" => self.tool_editrecord_match(args),
             _ => Err(String::from(McpRefusal::UnknownTool(name.to_string()))),
         }
     }
@@ -2037,6 +2100,135 @@ impl McpServer {
         }))
     }
 
+    /// The edit-record store handle for this server: the configured
+    /// store file, stamped with the lane of the first registered
+    /// root (the server's home repo; `general` when no root is
+    /// registered). Unconfigured is a named refusal, per face law.
+    fn editrecord_store(&self) -> std::result::Result<EditRecordStore, String> {
+        let path = self.config.edit_records_path.clone().ok_or_else(|| {
+            String::from(McpRefusal::EditRecordsNotConfigured(
+                "no edit-record store file configured".to_string(),
+            ))
+        })?;
+        let origin = self
+            .config
+            .roots
+            .first()
+            .map(|root| repo_lane(root))
+            .unwrap_or(Lane::General);
+        Ok(EditRecordStore::open(&path, origin))
+    }
+
+    /// Parse the shared add/replace argument shape. Missing or
+    /// mistyped required fields are `invalid_params`, naming the
+    /// field; field-level law (bounds, slugs, the label gate) is
+    /// the store's own validation.
+    fn editrecord_input(args: &serde_json::Value) -> std::result::Result<EditRecordInput, String> {
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing or mistyped required argument '{key}'"
+            )))
+        };
+        let id = arg_str(args, "id").ok_or_else(|| missing("id"))?;
+        let subjects: Vec<String> = args
+            .get("subjects")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<String>>()
+            })
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| missing("subjects"))?;
+        let answer = arg_str(args, "answer").ok_or_else(|| missing("answer"))?;
+        let source = arg_str(args, "source").ok_or_else(|| missing("source"))?;
+        let claimed_label = match arg_str(args, "content_label") {
+            Some(raw) => Some(ContentLabel::parse(&raw).ok_or_else(|| {
+                String::from(McpRefusal::InvalidParams(format!(
+                    "unknown content_label '{raw}'"
+                )))
+            })?),
+            None => None,
+        };
+        Ok(EditRecordInput {
+            id,
+            subjects,
+            answer,
+            source,
+            claimed_label,
+            label_evidence: arg_str(args, "label_evidence").unwrap_or_default(),
+        })
+    }
+
+    fn tool_editrecord_add(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let input = Self::editrecord_input(args)?;
+        let record = store.add(&input, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise stored record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_replace(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let input = Self::editrecord_input(args)?;
+        let record = store.replace(&input, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise stored record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_remove(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let id = arg_str(args, "id").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'id'".to_string(),
+            ))
+        })?;
+        let removed = store.remove(&id)?;
+        serde_json::to_value(&removed).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise removed record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_list(&mut self, _args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let records = store.list()?;
+        let values: Vec<serde_json::Value> = records
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        Ok(serde_json::json!({
+            "count": values.len(),
+            "records": values
+        }))
+    }
+
+    fn tool_editrecord_match(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let text = arg_str(args, "text").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'text'".to_string(),
+            ))
+        })?;
+        let hits = store.match_text(&text)?;
+        let values: Vec<serde_json::Value> = hits
+            .iter()
+            .filter_map(|h| serde_json::to_value(h).ok())
+            .collect();
+        Ok(serde_json::json!({
+            "count": values.len(),
+            "window_chars": store.policy().match_window_chars,
+            "matches": values
+        }))
+    }
+
     fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
         let repo = self.repo_required(args)?.clone();
         self.roadmap_json(&repo)
@@ -2398,6 +2590,7 @@ mod tests {
             leases_path: None,
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         })
@@ -2451,7 +2644,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 19);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -2476,6 +2669,11 @@ mod tests {
             "roadmap_rollup",
             "outcome_record",
             "outcome_list",
+            "editrecord_add",
+            "editrecord_replace",
+            "editrecord_remove",
+            "editrecord_list",
+            "editrecord_match",
         ] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
@@ -3229,6 +3427,7 @@ mod tests {
             leases_path: None,
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: Some(config),
         })
@@ -3689,6 +3888,7 @@ evidence: cap control fixture
             leases_path: None,
             policy_path: None,
             outcomes_path: Some(base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![repo],
             signet: None,
         })

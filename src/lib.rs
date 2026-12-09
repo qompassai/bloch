@@ -65,6 +65,9 @@ pub enum BlochError {
 /// Result type for bloch operations.
 pub type Result<T> = std::result::Result<T, BlochError>;
 
+/// Edit-record store (Engram NEW-1, storey 1): governed,
+/// model-facing fact records with verbatim-subject match.
+pub mod editrecord;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
@@ -2897,8 +2900,16 @@ pub(crate) enum McpRefusal {
     EntryNotFound(String),
     #[refusal(code = "evidence_unresolved")]
     EvidenceUnresolved(String),
+    #[refusal(code = "editrecord_duplicate")]
+    EditRecordDuplicate(String),
+    #[refusal(code = "editrecord_not_found")]
+    EditRecordNotFound(String),
+    #[refusal(code = "editrecords_not_configured")]
+    EditRecordsNotConfigured(String),
     #[refusal(code = "ideas_not_configured")]
     IdeasNotConfigured(String),
+    #[refusal(code = "invalid_editrecord")]
+    InvalidEditRecord(String),
     #[refusal(code = "invalid_outcome")]
     InvalidOutcome(String),
     #[refusal(code = "invalid_params")]
@@ -2959,12 +2970,16 @@ pub(crate) enum McpRefusal {
     UnlabeledCandidate(String),
     #[refusal(code = "write_failed")]
     WriteFailed(String),
+    #[refusal(code = "corrupt_editrecord_store")]
+    CorruptEditRecordStore(String),
     #[refusal(code = "corrupt_outcome_store")]
     CorruptOutcomeStore(String),
     #[refusal(code = "missing_result")]
     MissingResult(String),
     #[refusal(code = "missing_verification")]
     MissingVerification(String),
+    #[refusal(code = "nsfw_label_refused")]
+    NsfwLabelRefused(String),
     #[refusal(code = "read_failed")]
     ReadFailed(String),
     #[refusal(code = "unlabelled_outcome")]
@@ -3026,8 +3041,8 @@ pub fn strip_proposal_hash_marker(content: &str) -> String {
 pub fn stamp_proposal_hash(content: &str) -> String {
     let hash = content_sha256(content.as_bytes());
     let marker = format!("{PROPOSAL_HASH_PREFIX}{hash}{PROPOSAL_HASH_SUFFIX}\n");
-    if content.starts_with("---\n") {
-        if let Some(end) = content[4..].find("\n---\n") {
+    if let Some(frontmatter) = content.strip_prefix("---\n") {
+        if let Some(end) = frontmatter.find("\n---\n") {
             let at = 4 + end + 5;
             let mut out = String::with_capacity(content.len() + marker.len());
             out.push_str(&content[..at]);

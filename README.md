@@ -154,7 +154,7 @@ bloch serve --root ~/repos/a --root ~/repos/b \
   --policy policy.toml --ideas ~/register/IDEAS.md --board ~/board/TRACKER.md
 ```
 
-13 tools, annotations from birth: `memory_search` / `memory_get`
+19 tools, annotations from birth: `memory_search` / `memory_get`
 (read), `memory_propose` (inbox-only; requires the repo's current
 fencing generation and a live attention lease, verified
 server-side from the policy file), `memory_promote` (curator gate;
@@ -163,7 +163,11 @@ proposer ≠ promoter; evidence must resolve), `tracker_state` /
 `lessons_search` (cross-repo lessons + attempt aggregates),
 `roadmap_state` / `roadmap_rollup`, `outcome_record` /
 `outcome_list` (finished-run outcome records; lane labels enforced
-at write, reads lane-filtered). Content lanes are enforced in
+at write, reads lane-filtered), `editrecord_add` /
+`editrecord_replace` / `editrecord_remove` / `editrecord_list` /
+`editrecord_match` (governed, model-facing fact records, storey 1:
+labels decided at write, nsfw-labelled records refused, verbatim-
+subject match over a policy window for injection). Content lanes are enforced in
 server code: nsfw-labeled entries are never served to callers whose
 clearance covers only the general lane, and nsfw content cannot be
 proposed into a general-lane repo. The operator's own private memory

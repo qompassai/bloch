@@ -120,6 +120,82 @@ enum Command {
         /// Outcome store file (BL-1): append-only JSONL outcome records
         #[arg(long)]
         outcomes: Option<PathBuf>,
+        /// Edit-record store file (NEW-1, storey 1): governed
+        /// model-facing fact records (editrecord_* tools)
+        #[arg(long)]
+        edit_records: Option<PathBuf>,
+    },
+    /// Edit-record store operations (NEW-1, storey 1): governed,
+    /// model-facing fact records — the CLI face of the editrecord_*
+    /// MCP tools, over the same store file
+    Editrecord {
+        /// Store file (one JSON document; created on first write)
+        #[arg(long)]
+        store: PathBuf,
+        /// Repo root whose lane stamps new records (defaults to the
+        /// store file's directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[command(subcommand)]
+        op: EditrecordOp,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum EditrecordOp {
+    /// Add a record (id must be new; the label is decided from
+    /// --label + --label-evidence, and a decided nsfw label refuses)
+    Add {
+        /// Record id (slug)
+        id: String,
+        /// Verbatim trigger string (repeatable, 1-16)
+        #[arg(long = "subject", required = true)]
+        subjects: Vec<String>,
+        /// The fact payload surfaced on a match
+        #[arg(long)]
+        answer: String,
+        /// Provenance: where this fact came from
+        #[arg(long)]
+        source: String,
+        /// Claimed content label: sfw|nsfw (needs --label-evidence)
+        #[arg(long)]
+        label: Option<String>,
+        /// Evidence for the claimed label
+        #[arg(long, default_value = "")]
+        label_evidence: String,
+    },
+    /// Replace an existing record (absent id is an error)
+    Replace {
+        /// Record id (slug)
+        id: String,
+        /// Verbatim trigger string (repeatable, 1-16)
+        #[arg(long = "subject", required = true)]
+        subjects: Vec<String>,
+        /// The corrected fact payload
+        #[arg(long)]
+        answer: String,
+        /// Provenance: where this fact came from
+        #[arg(long)]
+        source: String,
+        /// Claimed content label: sfw|nsfw (needs --label-evidence)
+        #[arg(long)]
+        label: Option<String>,
+        /// Evidence for the claimed label
+        #[arg(long, default_value = "")]
+        label_evidence: String,
+    },
+    /// Remove a record by id (absent id is an error)
+    Remove {
+        /// Record id
+        id: String,
+    },
+    /// List every record, sorted by id (JSON)
+    List,
+    /// Match text against the store: verbatim subjects in the
+    /// trailing policy window (JSON)
+    Match {
+        /// Text to match (the recent context window)
+        text: String,
     },
 }
 
@@ -635,6 +711,112 @@ fn main() {
         return;
     }
 
+    if let Some(Command::Editrecord { store, root, op }) = &args.command {
+        use bloch::editrecord::{EditRecordInput, EditRecordStore};
+        let root = root.clone().unwrap_or_else(|| {
+            store
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+        let root = root.canonicalize().unwrap_or(root);
+        let origin = bloch::roadmap::repo_lane(&root);
+        let store = EditRecordStore::open(store, origin);
+        let parse_label = |label: &Option<String>| -> Option<ContentLabel> {
+            match label {
+                None => None,
+                Some(s) => match ContentLabel::parse(s) {
+                    Some(l) => Some(l),
+                    None => {
+                        eprintln!("bloch: error: --label must be sfw or nsfw");
+                        std::process::exit(2);
+                    }
+                },
+            }
+        };
+        let make_input = |id: &String,
+                          subjects: &Vec<String>,
+                          answer: &String,
+                          source: &String,
+                          label: &Option<String>,
+                          label_evidence: &String|
+         -> EditRecordInput {
+            EditRecordInput {
+                id: id.clone(),
+                subjects: subjects.clone(),
+                answer: answer.clone(),
+                source: source.clone(),
+                claimed_label: parse_label(label),
+                label_evidence: label_evidence.clone(),
+            }
+        };
+        let print_json = |value: serde_json::Value| {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+            );
+        };
+        let result: Result<serde_json::Value, String> = match op {
+            EditrecordOp::Add {
+                id,
+                subjects,
+                answer,
+                source,
+                label,
+                label_evidence,
+            } => store
+                .add(
+                    &make_input(id, subjects, answer, source, label, label_evidence),
+                    bloch::roadmap::now_epoch(),
+                )
+                .and_then(|r| {
+                    serde_json::to_value(&r).map_err(|e| format!("serialise record: {e}"))
+                }),
+            EditrecordOp::Replace {
+                id,
+                subjects,
+                answer,
+                source,
+                label,
+                label_evidence,
+            } => store
+                .replace(
+                    &make_input(id, subjects, answer, source, label, label_evidence),
+                    bloch::roadmap::now_epoch(),
+                )
+                .and_then(|r| {
+                    serde_json::to_value(&r).map_err(|e| format!("serialise record: {e}"))
+                }),
+            EditrecordOp::Remove { id } => store.remove(id).and_then(|r| {
+                serde_json::to_value(&r).map_err(|e| format!("serialise record: {e}"))
+            }),
+            EditrecordOp::List => store.list().and_then(|records| {
+                serde_json::to_value(&records)
+                    .map(|v| serde_json::json!({"count": records.len(), "records": v}))
+                    .map_err(|e| format!("serialise records: {e}"))
+            }),
+            EditrecordOp::Match { text } => store.match_text(text).and_then(|hits| {
+                serde_json::to_value(&hits)
+                    .map(|v| {
+                        serde_json::json!({
+                            "count": hits.len(),
+                            "window_chars": store.policy().match_window_chars,
+                            "matches": v
+                        })
+                    })
+                    .map_err(|e| format!("serialise matches: {e}"))
+            }),
+        };
+        match result {
+            Ok(value) => print_json(value),
+            Err(e) => {
+                eprintln!("bloch: error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(Command::Serve {
         roots,
         policy,
@@ -642,6 +824,7 @@ fn main() {
         ideas,
         board,
         outcomes,
+        edit_records,
     }) = &args.command
     {
         let roots = if roots.is_empty() {
@@ -667,6 +850,7 @@ fn main() {
             leases_path: leases.clone(),
             policy_path: policy.clone(),
             outcomes_path: outcomes.clone(),
+            edit_records_path: edit_records.clone(),
             roots,
             signet,
         };

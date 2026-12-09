@@ -31,11 +31,12 @@ use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
+use crate::editrecord::{EditRecordInput, EditRecordStore};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
-    attempt_history, decide_content_label, label_frontmatter, missing_birth_labels, now_epoch,
-    parse_label_frontmatter, read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp,
-    Lane, LiveAttempt, TaskStatus,
+    attempt_history, decide_content_label, effective_label, label_frontmatter,
+    missing_birth_labels, now_epoch, parse_label_frontmatter, read_attempts, repo_lane,
+    roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt, TaskStatus,
 };
 use crate::{
     content_sha256, memory_inbox, memory_promote, run_git, stamp_proposal_hash,
@@ -171,6 +172,10 @@ pub struct ServerConfig {
     pub policy_path: Option<PathBuf>,
     /// Outcome store (BL-1): append-only JSONL of fleet outcome records.
     pub outcomes_path: Option<PathBuf>,
+    /// Edit-record store (NEW-1, storey 1): one JSON document of
+    /// governed, model-facing fact records. Its origin lane is the
+    /// lane of the first registered root (the server's home repo).
+    pub edit_records_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
     /// Signet identity arm for `memory_promote` (bloch x signet
@@ -242,6 +247,13 @@ pub struct MemoryEntry {
     pub state: String,
     /// Record subject (§10.4; empty when the record carries none).
     pub subject: String,
+    /// Write-path audit F-1: the curated entry (`<repo>:<rel>`) this
+    /// record was promoted into, when the index could prove the
+    /// promotion. A superseded copy (the archive original of a
+    /// promoted record) stays addressable by ID but leaves default
+    /// search results and lesson derivation, so one record has
+    /// exactly one serving presence.
+    pub superseded_by: Option<String>,
     /// Entry text (bounded).
     pub text: String,
     /// First heading, or the file name.
@@ -424,6 +436,74 @@ fn entry_title(text: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// Text normalization for promotion matching (F-1): trim, and drop
+/// trailing promote-attestation comment lines (the server wrapper
+/// appends one to the curated target after `memory_promote` merges —
+/// the archive copy never carries it).
+fn normalized_record_text(text: &str) -> String {
+    let mut t = text.trim_end().to_string();
+    loop {
+        let trimmed = t.trim_end();
+        match trimmed.rfind('\n') {
+            Some(pos) => {
+                let last = trimmed[pos + 1..].trim();
+                if last.starts_with("<!-- bloch:promote-attestation ") && last.ends_with("-->") {
+                    t = trimmed[..pos].to_string();
+                } else {
+                    return trimmed.to_string();
+                }
+            }
+            None => {
+                let last = trimmed.trim();
+                if last.starts_with("<!-- bloch:promote-attestation ") && last.ends_with("-->") {
+                    return String::new();
+                }
+                return trimmed.to_string();
+            }
+        }
+    }
+}
+
+/// Mark archive entries whose record text now lives in a curated
+/// file of the same repo (write-path audit F-1: dual presence). The
+/// match is exact after normalization, against each promoted segment
+/// of each curated file — proof, not resemblance: a near-duplicate
+/// archive record is a different record and keeps serving.
+fn mark_superseded_promoted_copies(entries: &mut [MemoryEntry]) {
+    const CURATED: [&str; 4] = [
+        ".ai/memory/decisions.md",
+        ".ai/memory/patterns.md",
+        ".ai/memory/current.md",
+        ".ai/memory/lessons.md",
+    ];
+    let mut segments: Vec<(String, String)> = Vec::new(); // (entry id, normalized segment)
+    for e in entries.iter() {
+        if CURATED.contains(&e.rel.as_str()) {
+            for seg in crate::roadmap::promoted_segments(&e.text) {
+                let norm = normalized_record_text(seg);
+                if !norm.is_empty() {
+                    segments.push((e.id.clone(), norm));
+                }
+            }
+        }
+    }
+    if segments.is_empty() {
+        return;
+    }
+    for e in entries.iter_mut() {
+        if e.state != "archive" {
+            continue;
+        }
+        let norm = normalized_record_text(&e.text);
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some((id, _)) = segments.iter().find(|(_, s)| *s == norm) {
+            e.superseded_by = Some(id.clone());
+        }
+    }
+}
+
 fn parse_checklist(text: &str, entries: &[MemoryEntry], repo: &str) -> TrackerData {
     let mut generation: u64 = 1;
     let mut sections: Vec<TrackerSection> = Vec::new();
@@ -595,22 +675,46 @@ impl FleetIndex {
                     "promoted"
                 };
                 let (scope, subject) = crate::roadmap::parse_record_fields(&text);
+                // Curated files are multi-record containers (promote
+                // merges records into them): their label is the
+                // EFFECTIVE label — the most restrictive segment's
+                // (write-path audit F-1). Every other file keeps the
+                // plain stamp parse.
+                let curated = matches!(
+                    rel.as_str(),
+                    ".ai/memory/decisions.md"
+                        | ".ai/memory/patterns.md"
+                        | ".ai/memory/current.md"
+                        | ".ai/memory/lessons.md"
+                );
+                let label = if curated {
+                    crate::roadmap::effective_label(&text, lane)
+                } else {
+                    parse_label_frontmatter(&text, lane)
+                };
                 repo_entries.push(MemoryEntry {
                     id: format!("{}:{}", name, rel),
-                    label: parse_label_frontmatter(&text, lane),
+                    label,
                     rel,
                     repo: name.clone(),
                     scope,
                     state: state.to_string(),
                     subject,
+                    superseded_by: None,
                     title: entry_title(&text, &fname),
                     text,
                 });
             }
+            mark_superseded_promoted_copies(&mut repo_entries);
 
             // Lessons: lessons.md + attempt-fix records (inbox + archive).
+            // Superseded archive copies are skipped (F-1): the record
+            // serves once, from its curated home.
             let lessons_rel = ".ai/memory/lessons.md".to_string();
             for e in &repo_entries {
+                if e.superseded_by.is_some() {
+                    continue;
+                }
                 if e.rel == lessons_rel {
                     lessons.push(LessonEntry {
                         label: e.label.clone(),
@@ -791,7 +895,7 @@ fn snippet(text: &str, tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tool surface (14 tools, annotations from birth)
+// Tool surface (19 tools, annotations from birth)
 // ---------------------------------------------------------------------------
 
 mod tools {
@@ -870,7 +974,7 @@ mod tools {
         annotations = write()
     )]
         MemoryPropose,
-        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate for cross-lane and reclassification promotions (Owner ruling 2026-12-02); same-lane promotions require no tap.
+        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate for cross-lane and reclassification promotions (Owner ruling 2026-12-02); same-lane promotions require no tap. Label homogeneity (F-1a, wrapper level): a plain promotion whose candidate label differs from the target file's effective label is refused (mixed_label_promote) -- promote never creates a mixed-label file; a declared reclassification is exempt, as the wrapper itself re-stamps the candidate under the gates above.
         #[tool(
         name = "memory_promote",
         schema = obj(json!({
@@ -991,10 +1095,63 @@ mod tools {
         annotations = read()
     )]
         OutcomeList,
+        /// Write. Add a governed, model-facing fact record to the edit-record store (NEW-1, storey 1). The label is decided at write under bloch law from the claim + evidence; a record whose decided label is nsfw is refused (nsfw_label_refused) — this build's store never holds one. Storey 1 only: no hidden-state keys, no embeddings, no logit access.
+        #[tool(
+        name = "editrecord_add",
+        schema = obj(json!({
+                "id": s("Record id (slug: lowercase ASCII, digits, '-' or '_')."),
+                "subjects": {"type": "array", "description": "Verbatim trigger strings (1-16); any one appearing in the match window fires the record.", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
+                "answer": s("The fact payload surfaced on a match."),
+                "source": s("Provenance: where this fact came from (required)."),
+                "content_label": e("Claimed label (decided with label_evidence).", vec!["sfw", "nsfw"]),
+                "label_evidence": s("Evidence for the claimed label.")
+            }), vec!["id", "subjects", "answer", "source"]),
+        annotations = write()
+    )]
+        EditrecordAdd,
+        /// Write. Replace an existing edit record's subjects, answer, provenance, and label (same write gate as editrecord_add). The creation stamp is preserved. An absent id is refused (editrecord_not_found), never silently inserted.
+        #[tool(
+        name = "editrecord_replace",
+        schema = obj(json!({
+                "id": s("Record id to replace."),
+                "subjects": {"type": "array", "description": "Verbatim trigger strings (1-16).", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
+                "answer": s("The corrected fact payload."),
+                "source": s("Provenance: where this fact came from (required)."),
+                "content_label": e("Claimed label (decided with label_evidence).", vec!["sfw", "nsfw"]),
+                "label_evidence": s("Evidence for the claimed label.")
+            }), vec!["id", "subjects", "answer", "source"]),
+        annotations = write()
+    )]
+        EditrecordReplace,
+        /// Write. Remove an edit record by id, returning what was removed. An absent id is refused (editrecord_not_found), never a silent no-op.
+        #[tool(
+        name = "editrecord_remove",
+        schema = obj(json!({
+                "id": s("Record id to remove.")
+            }), vec!["id"]),
+        annotations = write()
+    )]
+        EditrecordRemove,
+        /// Read. Every edit record, sorted by id. All stored records are sfw by the write gate, so no clearance filter applies.
+        #[tool(
+        name = "editrecord_list",
+        schema = obj(json!({}), vec![]),
+        annotations = read()
+    )]
+        EditrecordList,
+        /// Read. Verbatim-subject match over the trailing policy window of the supplied text (window length is a store policy constant, never a caller parameter). Returns each firing record with the subject that fired and its policy-rendered injection string. The store returns records; callers decide what to do with them.
+        #[tool(
+        name = "editrecord_match",
+        schema = obj(json!({
+                "text": s("Text to match against (the recent context window).")
+            }), vec!["text"]),
+        annotations = read()
+    )]
+        EditrecordMatch,
     }
 }
 
-/// The 14 tool definitions with full schemas and MCP annotations.
+/// The 19 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
     tools::Tool::definitions()
 }
@@ -1107,6 +1264,11 @@ impl McpServer {
             "roadmap_rollup" => self.tool_roadmap_rollup(args),
             "outcome_record" => self.tool_outcome_record(args),
             "outcome_list" => self.tool_outcome_list(args),
+            "editrecord_add" => self.tool_editrecord_add(args),
+            "editrecord_replace" => self.tool_editrecord_replace(args),
+            "editrecord_remove" => self.tool_editrecord_remove(args),
+            "editrecord_list" => self.tool_editrecord_list(args),
+            "editrecord_match" => self.tool_editrecord_match(args),
             _ => Err(String::from(McpRefusal::UnknownTool(name.to_string()))),
         }
     }
@@ -1143,6 +1305,13 @@ impl McpServer {
                 if &e.state != s {
                     continue;
                 }
+            }
+            // Superseded archive copies (F-1) leave default search:
+            // the record serves once, from its curated home. An
+            // explicit state query still reaches the copy — it is
+            // provenance, not a second serving presence.
+            if e.superseded_by.is_some() && state_filter.is_none() {
+                continue;
             }
             let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
             if !text_matches(&hay, &tokens) {
@@ -1186,7 +1355,7 @@ impl McpServer {
                 id
             ))));
         }
-        Ok(serde_json::json!({
+        let mut value = serde_json::json!({
             "content_label": entry.label.content_label.as_str(),
             "evidence": entry.label.evidence,
             "id": entry.id,
@@ -1198,7 +1367,11 @@ impl McpServer {
             "subject": entry.subject,
             "text": entry.text,
             "title": entry.title,
-        }))
+        });
+        if let Some(target) = &entry.superseded_by {
+            value["superseded_by"] = serde_json::json!(target);
+        }
+        Ok(value)
     }
 
     fn tool_memory_propose(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -1496,6 +1669,57 @@ impl McpServer {
                 arg_str(args, "owner_tap").as_deref(),
                 now,
             )?);
+        }
+        // Label-homogeneity gate (write-path audit F-1a; Owner
+        // ruling 2026-12-09: wrapper level, the cure lane's
+        // preferred option). memory_promote merges the candidate
+        // INTO the target file, and readers see one effective
+        // label for a merged file -- the most restrictive
+        // segment's (F-1b). A plain promotion whose candidate
+        // label differs from the target's effective label would
+        // create a NEW mixed-label file: an nsfw candidate would
+        // restrict an sfw file for all its readers; an sfw
+        // candidate would ride into an nsfw file under its
+        // container. The refusal lives here, not in the lib: the
+        // wrapper can tell a gated reclassification from a plain
+        // promotion and the lib function cannot -- the lib-level
+        // version of this gate was implemented, run, and reverted
+        // for blocking exactly that act (see CURES.md).
+        //
+        // The exemption is a fact of this call, not a caller
+        // claim: a declared reclassification has already passed
+        // the branch above, which refuses without cited
+        // reclassification evidence and re-stamps the candidate
+        // itself; and where the signet arm is engaged it has
+        // already verified the principal certificate and obtained
+        // signetd's attestation, which binds the Owner tap for
+        // reclassification promotions whenever the server
+        // configures one (Owner ruling 2026-12-02). A call that
+        // failed any of those gates never reaches this check.
+        // Refusal leaves the inbox entry and the target untouched.
+        // The curated targets memory_promote accepts (its own
+        // ALLOWED list); any other target is the lib's refusal
+        // to make, not this gate's.
+        const CURATED_TARGETS: &[&str] =
+            &["decisions.md", "patterns.md", "current.md", "lessons.md"];
+        if arg_str(args, "reclassify_to").is_none() && CURATED_TARGETS.contains(&to.as_str()) {
+            let final_content = std::fs::read_to_string(&inbox_path).map_err(|_| {
+                String::from(McpRefusal::EntryNotFound(format!("inbox file {}", file)))
+            })?;
+            let candidate_label = parse_label_frontmatter(&final_content, repo.lane).content_label;
+            let dest = repo.root.join(".ai").join("memory").join(&to);
+            let existing = std::fs::read_to_string(&dest).unwrap_or_default();
+            if !existing.is_empty() {
+                let target_label = effective_label(&existing, repo.lane).content_label;
+                if target_label != candidate_label {
+                    return Err(String::from(McpRefusal::MixedLabelPromote(format!(
+                        "candidate is {}-labeled but {} is effectively {}-labeled; mixed-label merges are refused -- promote into a label-homogeneous target, or use the gated reclassification path",
+                        candidate_label.as_str(),
+                        to,
+                        target_label.as_str()
+                    ))));
+                }
+            }
         }
         let msg = memory_promote(&repo.root, &file, &to)
             .map_err(|e| String::from(McpRefusal::PromoteFailed(e.to_string())))?;
@@ -1844,7 +2068,7 @@ impl McpServer {
         }))
     }
 
-    fn roadmap_json(&self, repo: &FleetRepo) -> ToolResult {
+    fn roadmap_json(&self, repo: &FleetRepo, clearance: Clearance) -> ToolResult {
         let rollup = repo.roadmap.as_ref().ok_or_else(|| {
             String::from(McpRefusal::RoadmapNotFound(format!(
                 "repo {} has no .ai/roadmap.md",
@@ -1868,8 +2092,23 @@ impl McpServer {
                 })
             })
             .collect();
-        let lessons = crate::roadmap::recent_lessons(&repo.root, 3);
-        Ok(serde_json::json!({
+        // Write-path audit F-3: recent_lessons reads lessons.md
+        // content, so it is served under the same clearance
+        // discipline as every other read path — the field is OMITTED
+        // (never redacted in place) when the caller cannot see the
+        // lessons file's label, so the response does not oracle the
+        // file's existence or label. The label is the index's
+        // effective label for the file; without an index entry (no
+        // lessons.md) the lane default applies and the (empty) list
+        // is served as before.
+        let lessons_label = self
+            .index
+            .entries
+            .iter()
+            .find(|e| e.repo == repo.name && e.rel == ".ai/memory/lessons.md")
+            .map(|e| e.label.content_label)
+            .unwrap_or_else(|| crate::roadmap::default_label(repo.lane).content_label);
+        let mut value = serde_json::json!({
             "current_phase": rollup.current_phase,
             "green": rollup.green,
             "kind": rollup.kind,
@@ -1880,10 +2119,14 @@ impl McpServer {
             }),
             "percent_green": rollup.percent,
             "phases": phases,
-            "recent_lessons": lessons,
             "repo": repo.name,
             "total": rollup.total,
-        }))
+        });
+        if clearance.can_see(lessons_label) {
+            value["recent_lessons"] =
+                serde_json::json!(crate::roadmap::recent_lessons(&repo.root, 3));
+        }
+        Ok(value)
     }
 
     /// The lineage traversal (round 2). Per-hop lane law: a path
@@ -2037,16 +2280,147 @@ impl McpServer {
         }))
     }
 
-    fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
-        let repo = self.repo_required(args)?.clone();
-        self.roadmap_json(&repo)
+    /// The edit-record store handle for this server: the configured
+    /// store file, stamped with the lane of the first registered
+    /// root (the server's home repo; `general` when no root is
+    /// registered). Unconfigured is a named refusal, per face law.
+    fn editrecord_store(&self) -> std::result::Result<EditRecordStore, String> {
+        let path = self.config.edit_records_path.clone().ok_or_else(|| {
+            String::from(McpRefusal::EditRecordsNotConfigured(
+                "no edit-record store file configured".to_string(),
+            ))
+        })?;
+        let origin = self
+            .config
+            .roots
+            .first()
+            .map(|root| repo_lane(root))
+            .unwrap_or(Lane::General);
+        Ok(EditRecordStore::open(&path, origin))
     }
 
-    fn tool_roadmap_rollup(&mut self, _args: &serde_json::Value) -> ToolResult {
+    /// Parse the shared add/replace argument shape. Missing or
+    /// mistyped required fields are `invalid_params`, naming the
+    /// field; field-level law (bounds, slugs, the label gate) is
+    /// the store's own validation.
+    fn editrecord_input(args: &serde_json::Value) -> std::result::Result<EditRecordInput, String> {
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing or mistyped required argument '{key}'"
+            )))
+        };
+        let id = arg_str(args, "id").ok_or_else(|| missing("id"))?;
+        let subjects: Vec<String> = args
+            .get("subjects")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<String>>()
+            })
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| missing("subjects"))?;
+        let answer = arg_str(args, "answer").ok_or_else(|| missing("answer"))?;
+        let source = arg_str(args, "source").ok_or_else(|| missing("source"))?;
+        let claimed_label = match arg_str(args, "content_label") {
+            Some(raw) => Some(ContentLabel::parse(&raw).ok_or_else(|| {
+                String::from(McpRefusal::InvalidParams(format!(
+                    "unknown content_label '{raw}'"
+                )))
+            })?),
+            None => None,
+        };
+        Ok(EditRecordInput {
+            id,
+            subjects,
+            answer,
+            source,
+            claimed_label,
+            label_evidence: arg_str(args, "label_evidence").unwrap_or_default(),
+        })
+    }
+
+    fn tool_editrecord_add(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let input = Self::editrecord_input(args)?;
+        let record = store.add(&input, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise stored record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_replace(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let input = Self::editrecord_input(args)?;
+        let record = store.replace(&input, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise stored record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_remove(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let id = arg_str(args, "id").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'id'".to_string(),
+            ))
+        })?;
+        let removed = store.remove(&id)?;
+        serde_json::to_value(&removed).map_err(|e| {
+            String::from(McpRefusal::InvalidEditRecord(format!(
+                "serialise removed record: {e}"
+            )))
+        })
+    }
+
+    fn tool_editrecord_list(&mut self, _args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let records = store.list()?;
+        let values: Vec<serde_json::Value> = records
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        Ok(serde_json::json!({
+            "count": values.len(),
+            "records": values
+        }))
+    }
+
+    fn tool_editrecord_match(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.editrecord_store()?;
+        let text = arg_str(args, "text").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'text'".to_string(),
+            ))
+        })?;
+        let hits = store.match_text(&text)?;
+        let values: Vec<serde_json::Value> = hits
+            .iter()
+            .filter_map(|h| serde_json::to_value(h).ok())
+            .collect();
+        Ok(serde_json::json!({
+            "count": values.len(),
+            "window_chars": store.policy().match_window_chars,
+            "matches": values
+        }))
+    }
+
+    fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
+        let repo = self.repo_required(args)?.clone();
+        let clearance = self.clearance_for(args);
+        self.roadmap_json(&repo, clearance)
+    }
+
+    fn tool_roadmap_rollup(&mut self, args: &serde_json::Value) -> ToolResult {
+        let clearance = self.clearance_for(args);
         let mut repos = Vec::new();
         for repo in &self.index.repos {
             if repo.roadmap.is_some() {
-                if let Ok(v) = self.roadmap_json(repo) {
+                if let Ok(v) = self.roadmap_json(repo, clearance) {
                     repos.push(v);
                 }
             }
@@ -2398,6 +2772,7 @@ mod tests {
             leases_path: None,
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         })
@@ -2451,7 +2826,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 19);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -2476,6 +2851,11 @@ mod tests {
             "roadmap_rollup",
             "outcome_record",
             "outcome_list",
+            "editrecord_add",
+            "editrecord_replace",
+            "editrecord_remove",
+            "editrecord_list",
+            "editrecord_match",
         ] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
@@ -3002,6 +3382,180 @@ mod tests {
         let _ = fs::remove_dir_all(&fx.base);
     }
 
+    fn server_over(base: &Path, roots: Vec<PathBuf>) -> McpServer {
+        let policy_path = base.join("appa.toml");
+        fs::write(&policy_path, policy_text()).unwrap();
+        McpServer::new(ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: Some(base.join("outcomes.jsonl")),
+            edit_records_path: None,
+            roots,
+            signet: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn index_merged_lessons_most_restrictive_and_archive_superseded() {
+        // Write-path audit F-1 at the index: a legacy mixed-label
+        // lessons.md (hand-built — promote now refuses to create
+        // one) is labelled by its most restrictive segment, and the
+        // archive originals of its segments are marked superseded:
+        // they leave lesson derivation and default search, so each
+        // record serves exactly once.
+        let base = tmp_root("f1index");
+        let repo = base.join("repo_x");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(mem.join("archive")).unwrap();
+        fs::write(repo.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        let sfw_seg = "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: reviewed\n---\n# Clean lesson\n\nquixotic sprocket calibration note";
+        let nsfw_seg = "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n# Adult lesson\n\nadult pacing note";
+        fs::write(
+            mem.join("lessons.md"),
+            format!("{sfw_seg}\n\n---\n\n{nsfw_seg}"),
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive")
+                .join("1700000000-worker-attempt-fix-r-201.md"),
+            sfw_seg,
+        )
+        .unwrap();
+        fs::write(
+            mem.join("archive").join("1700000001-worker-adult.md"),
+            nsfw_seg,
+        )
+        .unwrap();
+        let srv = server_over(&base, vec![repo.clone()]);
+
+        // The container takes the most restrictive segment's label.
+        let lessons_entry = srv
+            .index
+            .entries
+            .iter()
+            .find(|e| e.rel == ".ai/memory/lessons.md")
+            .unwrap();
+        assert_eq!(lessons_entry.label.content_label, ContentLabel::Nsfw);
+        // Both archive copies are marked superseded by the container.
+        for e in srv.index.entries.iter().filter(|e| e.state == "archive") {
+            assert_eq!(
+                e.superseded_by.as_deref(),
+                Some(lessons_entry.id.as_str()),
+                "archive entry {} must be superseded",
+                e.id
+            );
+        }
+        // Lesson derivation serves the record once (the container),
+        // never the superseded attempt-fix copy.
+        let repo_lessons: Vec<_> = srv
+            .index
+            .lessons
+            .iter()
+            .filter(|l| l.repo == lessons_entry.repo)
+            .collect();
+        assert_eq!(repo_lessons.len(), 1);
+        assert_eq!(repo_lessons[0].source, ".ai/memory/lessons.md");
+
+        // Default search (restricted clearance, so labels do not
+        // filter): the sfw segment's text answers from the container
+        // only; the archive copy answers only an explicit state
+        // query.
+        let mut srv = srv;
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "quixotic", "clearance": "all"}),
+        );
+        let results = resp["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert_eq!(results.len(), 1, "{:?}", results);
+        assert_eq!(results[0]["rel"], ".ai/memory/lessons.md");
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "quixotic", "clearance": "all", "state": "archive"}),
+        );
+        let results = resp["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert_eq!(results.len(), 1, "{:?}", results);
+        assert!(results[0]["rel"].as_str().unwrap().contains("archive"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn roadmap_state_omits_recent_lessons_without_clearance() {
+        // Write-path audit F-3: roadmap_state / roadmap_rollup used
+        // to embed recent_lessons read straight from disk with NO
+        // clearance. Post-cure the field is omitted entirely for a
+        // caller who cannot see the lessons file's label, and served
+        // to a cleared caller.
+        let base = tmp_root("f3roadmap");
+        let repo = base.join("repo_y");
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(repo.join(".ai").join("lane"), "lane: restricted\n").unwrap();
+        crate::roadmap::bloch_init(&repo, Some(crate::roadmap::RepoKind::App)).unwrap();
+        fs::write(
+            mem.join("lessons.md"),
+            "---\norigin_lane: restricted\ncontent_label: nsfw\nevidence: owner review\n---\n# Lessons\n\n- classified pacing lesson: hold the beat.\n",
+        )
+        .unwrap();
+        let mut srv = server_over(&base, vec![repo.clone()]);
+
+        let resp = call(
+            &mut srv,
+            "roadmap_state",
+            serde_json::json!({"repo": "repo_y"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let v = &resp["result"]["structuredContent"];
+        assert!(
+            v.get("recent_lessons").is_none(),
+            "field must be omitted, got: {}",
+            v
+        );
+        assert!(
+            !result_text(&resp).contains("classified pacing lesson"),
+            "lesson text must not leak in any field"
+        );
+        let resp = call(
+            &mut srv,
+            "roadmap_state",
+            serde_json::json!({"repo": "repo_y", "clearance": "all"}),
+        );
+        let v = &resp["result"]["structuredContent"];
+        let lessons = v["recent_lessons"].as_array().unwrap();
+        assert!(
+            lessons
+                .iter()
+                .any(|l| l.as_str().unwrap().contains("classified pacing lesson")),
+            "{:?}",
+            lessons
+        );
+        // The rollup follows the same discipline.
+        let resp = call(&mut srv, "roadmap_rollup", serde_json::json!({}));
+        let repos = resp["result"]["structuredContent"]["repos"]
+            .as_array()
+            .unwrap();
+        assert_eq!(repos.len(), 1);
+        assert!(repos[0].get("recent_lessons").is_none());
+        let resp = call(
+            &mut srv,
+            "roadmap_rollup",
+            serde_json::json!({"clearance": "all"}),
+        );
+        let repos = resp["result"]["structuredContent"]["repos"]
+            .as_array()
+            .unwrap();
+        assert!(repos[0]["recent_lessons"].is_array());
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn roadmap_state_and_rollup() {
         let fx = fixture();
@@ -3229,6 +3783,7 @@ mod tests {
             leases_path: None,
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: Some(config),
         })
@@ -3689,6 +4244,7 @@ evidence: cap control fixture
             leases_path: None,
             policy_path: None,
             outcomes_path: Some(base.join("outcomes.jsonl")),
+            edit_records_path: None,
             roots: vec![repo],
             signet: None,
         })
@@ -3982,6 +4538,135 @@ evidence: cap control fixture
             .join("archive")
             .join("1700000002-worker-planted.md")
             .exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn promote_mixed_label_refused_at_wrapper_unless_reclassified() {
+        // Write-path audit F-1a at the wrapper (Owner ruling
+        // 2026-12-09): a PLAIN promotion that would create a
+        // mixed-label curated file is refused mixed_label_promote
+        // by the memory_promote tool, in both directions -- while
+        // the canonical merge through the gated reclassification
+        // path (reclassify_to + cited evidence; the wrapper
+        // re-stamps the candidate itself) lands. Restricted repo_b
+        // is used throughout so the lib lane wall (general repos
+        // only) cannot fire first and mask the gate under test;
+        // every candidate is hash-bound, so absent this gate each
+        // plain promotion below would land.
+        let fx = fixture();
+        let mut srv = server(&fx);
+        fs::create_dir_all(fx.repo_b.join("evidence")).unwrap();
+        fs::write(
+            fx.repo_b.join("evidence").join("gate-run.txt"),
+            "gate evidence",
+        )
+        .unwrap();
+        let mem_b = fx.repo_b.join(".ai").join("memory");
+        let inbox_b = mem_b.join("inbox");
+        let lessons_b = mem_b.join("lessons.md");
+        let lessons_before = fs::read_to_string(&lessons_b).unwrap();
+        assert!(
+            lessons_before.contains("content_label: nsfw"),
+            "{lessons_before}"
+        );
+
+        let write_candidate = |name: &str, label: &str, body: &str| {
+            let text = format!(
+                "---\norigin_lane: restricted\ncontent_label: {label}\nevidence: unit test fixture\n---\n<!-- bloch:proposer worker-1 -->\n{body}"
+            );
+            fs::write(inbox_b.join(name), crate::stamp_proposal_hash(&text)).unwrap();
+        };
+        let promote_b = |srv: &mut McpServer, file: &str, to: &str, extra: serde_json::Value| {
+            let mut args = serde_json::json!({
+                "repo": "repo_b", "file": file, "to": to,
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call(srv, "memory_promote", args)
+        };
+
+        // (a) sfw candidate into the nsfw lessons.md: refused.
+        write_candidate("1700000010-worker-1-clean.md", "sfw", "clean lesson body");
+        let resp = promote_b(
+            &mut srv,
+            "1700000010-worker-1-clean.md",
+            "lessons.md",
+            serde_json::json!({}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("mixed_label_promote"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b.join("1700000010-worker-1-clean.md").exists());
+        assert_eq!(fs::read_to_string(&lessons_b).unwrap(), lessons_before);
+
+        // (b) nsfw candidate into an sfw patterns.md: refused.
+        let sfw_patterns = "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: reviewed\n---\n# Patterns\n\nclean pattern";
+        fs::write(mem_b.join("patterns.md"), sfw_patterns).unwrap();
+        write_candidate("1700000011-worker-1-adult.md", "nsfw", "adult pattern body");
+        let resp = promote_b(
+            &mut srv,
+            "1700000011-worker-1-adult.md",
+            "patterns.md",
+            serde_json::json!({}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("mixed_label_promote"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b.join("1700000011-worker-1-adult.md").exists());
+        assert_eq!(
+            fs::read_to_string(mem_b.join("patterns.md")).unwrap(),
+            sfw_patterns
+        );
+
+        // (c) Homogeneous control: an nsfw candidate into the nsfw
+        // lessons.md promotes.
+        write_candidate(
+            "1700000012-worker-1-adult2.md",
+            "nsfw",
+            "second adult lesson",
+        );
+        let resp = promote_b(
+            &mut srv,
+            "1700000012-worker-1-adult2.md",
+            "lessons.md",
+            serde_json::json!({}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        assert!(fs::read_to_string(&lessons_b)
+            .unwrap()
+            .contains("second adult lesson"));
+
+        // (d) The exemption: an nsfw candidate reclassified to sfw
+        // through the gated path merges into the nsfw lessons.md
+        // under its new label -- the canonical reclassification
+        // act, which the reverted lib-level gate blocked.
+        write_candidate(
+            "1700000013-worker-1-reclass.md",
+            "nsfw",
+            "finding awaiting reclassification",
+        );
+        let resp = promote_b(
+            &mut srv,
+            "1700000013-worker-1-reclass.md",
+            "lessons.md",
+            serde_json::json!({"reclassify_to": "sfw", "reclassify_evidence": "evidence/gate-run.txt"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let lessons = fs::read_to_string(&lessons_b).unwrap();
+        assert!(
+            lessons.contains("finding awaiting reclassification"),
+            "{lessons}"
+        );
+        assert!(lessons.contains("bloch:reclassified_by"), "{lessons}");
         let _ = fs::remove_dir_all(&fx.base);
     }
 

@@ -232,6 +232,46 @@ fn tools_list_requires_modern_meta() {
 }
 
 #[test]
+fn modern_ping_answers_empty_object_and_other_pings_keep_their_refusals() {
+    let base = temp_dir("ping");
+    let root = fixture_root(&base);
+    let mut srv = RawServer::spawn(&root);
+    // A served modern session first: discover + tools/list.
+    let frames = srv.exchange(&[discover(1)], 1);
+    assert_eq!(
+        by_id(&frames, 1)["result"]["supportedVersions"],
+        serde_json::json!(["2026-07-28"])
+    );
+    let list = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{META}}}}}"#);
+    let frames = srv.exchange(&[list], 1);
+    assert!(by_id(&frames, 2)["result"]["tools"].is_array());
+    // The regression pin: a modern ping is answered with the
+    // empty object {} (pre-cure it drew -32601 from the SDK,
+    // which has no modern-era ping handler).
+    let modern = format!(r#"{{"jsonrpc":"2.0","id":3,"method":"ping","params":{{{META}}}}}"#);
+    let frames = srv.exchange(&[modern], 1);
+    let frame = by_id(&frames, 3);
+    assert_eq!(frame["result"], serde_json::json!({}), "{frame}");
+    assert!(frame.get("error").is_none(), "{frame}");
+    // A ping without _meta keeps the SDK's -32602 refusal.
+    let bare = r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":{}}"#.to_string();
+    let frames = srv.exchange(&[bare], 1);
+    assert_eq!(by_id(&frames, 4)["error"]["code"], -32602);
+    // A legacy-era ping keeps the SDK's -32022 refusal.
+    let legacy =
+        format!(r#"{{"jsonrpc":"2.0","id":5,"method":"ping","params":{{{LEGACY_META}}}}}"#);
+    let frames = srv.exchange(&[legacy], 1);
+    let frame = by_id(&frames, 5);
+    assert_eq!(frame["error"]["code"], -32022, "{frame}");
+    assert_eq!(
+        frame["error"]["data"]["supported"],
+        serde_json::json!(["2026-07-28"])
+    );
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn framing_errors_follow_the_guard_contract() {
     let base = temp_dir("framing");
     let root = fixture_root(&base);

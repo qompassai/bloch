@@ -2922,6 +2922,8 @@ pub(crate) enum McpRefusal {
     LeaseExpired(String),
     #[refusal(code = "lease_required")]
     LeaseRequired(String),
+    #[refusal(code = "mixed_label_promote")]
+    MixedLabelPromote(String),
     #[refusal(code = "outcomes_not_configured")]
     OutcomesNotConfigured(String),
     #[refusal(code = "owner_tap_invalid")]
@@ -3823,7 +3825,10 @@ mod tests {
         let msg = format!("{}", err);
         assert!(msg.contains("lane_wall_refusal"), "{}", msg);
         assert!(mem_dir.join("inbox").join("123-agent-planted.md").exists());
-        assert!(!mem_dir.join("archive").join("123-agent-planted.md").exists());
+        assert!(!mem_dir
+            .join("archive")
+            .join("123-agent-planted.md")
+            .exists());
         assert_eq!(
             fs::read_to_string(mem_dir.join("lessons.md")).unwrap(),
             "curated lessons"

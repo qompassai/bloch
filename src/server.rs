@@ -34,9 +34,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use crate::editrecord::{EditRecordInput, EditRecordStore};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
-    attempt_history, decide_content_label, label_frontmatter, missing_birth_labels, now_epoch,
-    parse_label_frontmatter, read_attempts, repo_lane, roadmap_status, ContentLabel, LabelStamp,
-    Lane, LiveAttempt, TaskStatus,
+    attempt_history, decide_content_label, effective_label, label_frontmatter,
+    missing_birth_labels, now_epoch, parse_label_frontmatter, read_attempts, repo_lane,
+    roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt, TaskStatus,
 };
 use crate::{
     content_sha256, memory_inbox, memory_promote, run_git, stamp_proposal_hash,
@@ -974,7 +974,7 @@ mod tools {
         annotations = write()
     )]
         MemoryPropose,
-        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate for cross-lane and reclassification promotions (Owner ruling 2026-12-02); same-lane promotions require no tap.
+        /// Gated write. Promote an inbox entry to a curated file. Promoter: pax or owner, never the proposer; evidence must resolve. Birth-metadata gate (D-1030): missing origin_lane/content_label refused (unlabeled_candidate). Lane wall (SPEC §9): effective-nsfw candidate refused into a general-lane repo (lane_wall_refusal). nsfw->sfw reclassification only here, with reclassify_evidence. Hash binding: the candidate's bytes must match the propose-time SHA-256 — no marker refused (proposal_hash_missing), changed bytes refused (proposal_hash_mismatch, both hashes named). A landed promotion appends a bloch:promote-attestation record (verified hash, propose-time hash, promoter, repo git identity, server OS user) to the target file and returns it as attestation. Signet arm: when the server pins a signet CA, principal_cert (hex signetcert/1, principal bloch-promoter) is required and signetd attests the promotion (signetatt/1) before anything moves; the cert principal replaces the git identity as promoter of record and the attestation object is embedded in the record. When the server configures an Owner tap, owner_tap must accompany the certificate for cross-lane and reclassification promotions (Owner ruling 2026-12-02); same-lane promotions require no tap. Label homogeneity (F-1a, wrapper level): a plain promotion whose candidate label differs from the target file's effective label is refused (mixed_label_promote) -- promote never creates a mixed-label file; a declared reclassification is exempt, as the wrapper itself re-stamps the candidate under the gates above.
         #[tool(
         name = "memory_promote",
         schema = obj(json!({
@@ -1669,6 +1669,57 @@ impl McpServer {
                 arg_str(args, "owner_tap").as_deref(),
                 now,
             )?);
+        }
+        // Label-homogeneity gate (write-path audit F-1a; Owner
+        // ruling 2026-12-09: wrapper level, the cure lane's
+        // preferred option). memory_promote merges the candidate
+        // INTO the target file, and readers see one effective
+        // label for a merged file -- the most restrictive
+        // segment's (F-1b). A plain promotion whose candidate
+        // label differs from the target's effective label would
+        // create a NEW mixed-label file: an nsfw candidate would
+        // restrict an sfw file for all its readers; an sfw
+        // candidate would ride into an nsfw file under its
+        // container. The refusal lives here, not in the lib: the
+        // wrapper can tell a gated reclassification from a plain
+        // promotion and the lib function cannot -- the lib-level
+        // version of this gate was implemented, run, and reverted
+        // for blocking exactly that act (see CURES.md).
+        //
+        // The exemption is a fact of this call, not a caller
+        // claim: a declared reclassification has already passed
+        // the branch above, which refuses without cited
+        // reclassification evidence and re-stamps the candidate
+        // itself; and where the signet arm is engaged it has
+        // already verified the principal certificate and obtained
+        // signetd's attestation, which binds the Owner tap for
+        // reclassification promotions whenever the server
+        // configures one (Owner ruling 2026-12-02). A call that
+        // failed any of those gates never reaches this check.
+        // Refusal leaves the inbox entry and the target untouched.
+        // The curated targets memory_promote accepts (its own
+        // ALLOWED list); any other target is the lib's refusal
+        // to make, not this gate's.
+        const CURATED_TARGETS: &[&str] =
+            &["decisions.md", "patterns.md", "current.md", "lessons.md"];
+        if arg_str(args, "reclassify_to").is_none() && CURATED_TARGETS.contains(&to.as_str()) {
+            let final_content = std::fs::read_to_string(&inbox_path).map_err(|_| {
+                String::from(McpRefusal::EntryNotFound(format!("inbox file {}", file)))
+            })?;
+            let candidate_label = parse_label_frontmatter(&final_content, repo.lane).content_label;
+            let dest = repo.root.join(".ai").join("memory").join(&to);
+            let existing = std::fs::read_to_string(&dest).unwrap_or_default();
+            if !existing.is_empty() {
+                let target_label = effective_label(&existing, repo.lane).content_label;
+                if target_label != candidate_label {
+                    return Err(String::from(McpRefusal::MixedLabelPromote(format!(
+                        "candidate is {}-labeled but {} is effectively {}-labeled; mixed-label merges are refused -- promote into a label-homogeneous target, or use the gated reclassification path",
+                        candidate_label.as_str(),
+                        to,
+                        target_label.as_str()
+                    ))));
+                }
+            }
         }
         let msg = memory_promote(&repo.root, &file, &to)
             .map_err(|e| String::from(McpRefusal::PromoteFailed(e.to_string())))?;
@@ -4487,6 +4538,135 @@ evidence: cap control fixture
             .join("archive")
             .join("1700000002-worker-planted.md")
             .exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn promote_mixed_label_refused_at_wrapper_unless_reclassified() {
+        // Write-path audit F-1a at the wrapper (Owner ruling
+        // 2026-12-09): a PLAIN promotion that would create a
+        // mixed-label curated file is refused mixed_label_promote
+        // by the memory_promote tool, in both directions -- while
+        // the canonical merge through the gated reclassification
+        // path (reclassify_to + cited evidence; the wrapper
+        // re-stamps the candidate itself) lands. Restricted repo_b
+        // is used throughout so the lib lane wall (general repos
+        // only) cannot fire first and mask the gate under test;
+        // every candidate is hash-bound, so absent this gate each
+        // plain promotion below would land.
+        let fx = fixture();
+        let mut srv = server(&fx);
+        fs::create_dir_all(fx.repo_b.join("evidence")).unwrap();
+        fs::write(
+            fx.repo_b.join("evidence").join("gate-run.txt"),
+            "gate evidence",
+        )
+        .unwrap();
+        let mem_b = fx.repo_b.join(".ai").join("memory");
+        let inbox_b = mem_b.join("inbox");
+        let lessons_b = mem_b.join("lessons.md");
+        let lessons_before = fs::read_to_string(&lessons_b).unwrap();
+        assert!(
+            lessons_before.contains("content_label: nsfw"),
+            "{lessons_before}"
+        );
+
+        let write_candidate = |name: &str, label: &str, body: &str| {
+            let text = format!(
+                "---\norigin_lane: restricted\ncontent_label: {label}\nevidence: unit test fixture\n---\n<!-- bloch:proposer worker-1 -->\n{body}"
+            );
+            fs::write(inbox_b.join(name), crate::stamp_proposal_hash(&text)).unwrap();
+        };
+        let promote_b = |srv: &mut McpServer, file: &str, to: &str, extra: serde_json::Value| {
+            let mut args = serde_json::json!({
+                "repo": "repo_b", "file": file, "to": to,
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            call(srv, "memory_promote", args)
+        };
+
+        // (a) sfw candidate into the nsfw lessons.md: refused.
+        write_candidate("1700000010-worker-1-clean.md", "sfw", "clean lesson body");
+        let resp = promote_b(
+            &mut srv,
+            "1700000010-worker-1-clean.md",
+            "lessons.md",
+            serde_json::json!({}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("mixed_label_promote"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b.join("1700000010-worker-1-clean.md").exists());
+        assert_eq!(fs::read_to_string(&lessons_b).unwrap(), lessons_before);
+
+        // (b) nsfw candidate into an sfw patterns.md: refused.
+        let sfw_patterns = "---\norigin_lane: restricted\ncontent_label: sfw\nevidence: reviewed\n---\n# Patterns\n\nclean pattern";
+        fs::write(mem_b.join("patterns.md"), sfw_patterns).unwrap();
+        write_candidate("1700000011-worker-1-adult.md", "nsfw", "adult pattern body");
+        let resp = promote_b(
+            &mut srv,
+            "1700000011-worker-1-adult.md",
+            "patterns.md",
+            serde_json::json!({}),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("mixed_label_promote"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(inbox_b.join("1700000011-worker-1-adult.md").exists());
+        assert_eq!(
+            fs::read_to_string(mem_b.join("patterns.md")).unwrap(),
+            sfw_patterns
+        );
+
+        // (c) Homogeneous control: an nsfw candidate into the nsfw
+        // lessons.md promotes.
+        write_candidate(
+            "1700000012-worker-1-adult2.md",
+            "nsfw",
+            "second adult lesson",
+        );
+        let resp = promote_b(
+            &mut srv,
+            "1700000012-worker-1-adult2.md",
+            "lessons.md",
+            serde_json::json!({}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        assert!(fs::read_to_string(&lessons_b)
+            .unwrap()
+            .contains("second adult lesson"));
+
+        // (d) The exemption: an nsfw candidate reclassified to sfw
+        // through the gated path merges into the nsfw lessons.md
+        // under its new label -- the canonical reclassification
+        // act, which the reverted lib-level gate blocked.
+        write_candidate(
+            "1700000013-worker-1-reclass.md",
+            "nsfw",
+            "finding awaiting reclassification",
+        );
+        let resp = promote_b(
+            &mut srv,
+            "1700000013-worker-1-reclass.md",
+            "lessons.md",
+            serde_json::json!({"reclassify_to": "sfw", "reclassify_evidence": "evidence/gate-run.txt"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let lessons = fs::read_to_string(&lessons_b).unwrap();
+        assert!(
+            lessons.contains("finding awaiting reclassification"),
+            "{lessons}"
+        );
+        assert!(lessons.contains("bloch:reclassified_by"), "{lessons}");
         let _ = fs::remove_dir_all(&fx.base);
     }
 

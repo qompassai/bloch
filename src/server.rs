@@ -1154,7 +1154,25 @@ mod tools {
 
 /// The 19 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
-    tools::Tool::definitions()
+    let mut definitions = tools::Tool::definitions();
+    // MCP Apps (SEP-1865): `tracker_rollup` is the rollup board's
+    // primary backing tool, so its definition carries the tool-to-UI
+    // link (`_meta.ui.resourceUri`) the served surface carries.
+    // Declaring it here -- the single source the rmcp conversion
+    // reads -- keeps the definitions and the served tools identical.
+    if let Some(tools) = definitions.as_array_mut() {
+        for tool in tools.iter_mut() {
+            if tool.get("name").and_then(|n| n.as_str()) == Some("tracker_rollup") {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert(
+                        "_meta".to_string(),
+                        serde_json::Value::Object(crate::app::tool_ui_meta().0),
+                    );
+                }
+            }
+        }
+    }
+    definitions
 }
 
 // ---------------------------------------------------------------------------

@@ -67,6 +67,8 @@ pub type Result<T> = std::result::Result<T, BlochError>;
 
 /// Edit-record store (Engram NEW-1, storey 1): governed,
 /// model-facing fact records with verbatim-subject match.
+/// MCP Apps surface (SEP-1865): the rollup board App.
+pub mod app;
 pub mod editrecord;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.

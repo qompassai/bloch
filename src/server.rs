@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    ServerConfig as RmcpServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
+    ServerCapabilities, ServerConfig as RmcpServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -1153,7 +1154,25 @@ mod tools {
 
 /// The 19 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
-    tools::Tool::definitions()
+    let mut definitions = tools::Tool::definitions();
+    // MCP Apps (SEP-1865): `tracker_rollup` is the rollup board's
+    // primary backing tool, so its definition carries the tool-to-UI
+    // link (`_meta.ui.resourceUri`) the served surface carries.
+    // Declaring it here -- the single source the rmcp conversion
+    // reads -- keeps the definitions and the served tools identical.
+    if let Some(tools) = definitions.as_array_mut() {
+        for tool in tools.iter_mut() {
+            if tool.get("name").and_then(|n| n.as_str()) == Some("tracker_rollup") {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert(
+                        "_meta".to_string(),
+                        serde_json::Value::Object(crate::app::tool_ui_meta().0),
+                    );
+                }
+            }
+        }
+    }
+    definitions
 }
 
 // ---------------------------------------------------------------------------
@@ -2506,8 +2525,14 @@ fn rmcp_tools() -> std::result::Result<Vec<Tool>, String> {
     let definitions = tool_definitions();
     let mut tools = Vec::new();
     for def in definitions.as_array().cloned().unwrap_or_default() {
-        let tool: Tool =
+        let mut tool: Tool =
             serde_json::from_value(def).map_err(|e| format!("tool definition: {e}"))?;
+        // MCP Apps (SEP-1865): the primary backing tool links the
+        // rollup-board App resource. This is the only tool-side
+        // change — the tool's results are untouched by it.
+        if tool.name == "tracker_rollup" {
+            tool.meta = Some(crate::app::tool_ui_meta());
+        }
         tools.push(tool);
     }
     Ok(tools)
@@ -2522,8 +2547,68 @@ impl ServerHandler for BlochHandler {
     }
 
     fn get_info(&self) -> RmcpServerConfig {
-        RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(
+            crate::app::UI_EXTENSION_ID.to_string(),
+            crate::app::extension_settings(),
+        );
+        capabilities.extensions = Some(extensions);
+        RmcpServerConfig::new(capabilities)
             .with_server_info(Implementation::new("bloch", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult {
+            resources: vec![crate::app::board_resource()],
+            ..Default::default()
+        })
+    }
+
+    /// Render the one Apps surface at read time, from live
+    /// state, under the fail-closed general clearance (see
+    /// `crate::app` law). Any other URI is a typed refusal.
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResponse, ErrorData> {
+        if request.uri != crate::app::BOARD_URI {
+            return Err(ErrorData::invalid_params(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        let server = Arc::clone(&self.server);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut server = server
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::app::render_board(&mut server)
+        })
+        .await;
+        match outcome {
+            Ok(html) => Ok(
+                ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                    uri: crate::app::BOARD_URI.to_string(),
+                    mime_type: Some(crate::app::APP_MIME_TYPE.to_string()),
+                    text: html,
+                    meta: Some(crate::app::resource_ui_meta()),
+                }])
+                .into(),
+            ),
+            Err(join) => Err(ErrorData::internal_error(
+                format!("render task failed: {join}"),
+                None,
+            )),
+        }
     }
 
     async fn list_tools(
@@ -2568,6 +2653,13 @@ impl ServerHandler for BlochHandler {
                 let text = serde_json::to_string_pretty(&value).unwrap_or_default();
                 let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                 result.structured_content = Some(value);
+                // MCP Apps link on the primary backing tool only;
+                // the text result above is byte-identical whether
+                // or not the client negotiated the extension (the
+                // handler never inspects client capabilities).
+                if request.name == "tracker_rollup" {
+                    result.meta = Some(crate::app::tool_ui_meta());
+                }
                 Ok(result.into())
             }
             Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into()),

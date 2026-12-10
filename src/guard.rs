@@ -66,6 +66,7 @@ pub const MAX_LINE_BYTES: usize = 1_048_576;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
+const INVALID_PARAMS: i32 = -32602;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// Stdout shared by the guard (its own error frames) and the pump
@@ -218,6 +219,27 @@ fn classify(line: &[u8]) -> Action {
     }
     if method == "ping" && ping_is_modern(object) {
         return Action::Respond(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+    }
+    // MCP Apps enabling fix (SEP-1865, the gunsmith pilot's
+    // guard shape): `resources/list` forwards verbatim like
+    // every other modern frame, and `resources/read` is
+    // shape-validated here, the way the pilot validates it —
+    // a missing or non-string `uri` is refused at the guard
+    // with the baseline params error; a well-shaped read
+    // forwards to the server handler, which owns the
+    // unknown-URI refusal.
+    if method == "resources/read" {
+        let uri_ok = object
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .is_some_and(Value::is_string);
+        if !uri_ok {
+            return Action::Respond(error_frame(
+                id,
+                INVALID_PARAMS,
+                "resources/read requires a uri",
+            ));
+        }
     }
     Action::Forward(trimmed.as_bytes().to_vec())
 }
@@ -498,6 +520,35 @@ mod tests {
             "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tracker_rollup\",\"arguments\":{},\"_meta\":{}}}",
             "{\"id\":4,\"method\":\"ping\",\"params\":{\"_meta\":{}}}",
             "{\"id\":5,\"method\":\"prompts/list\",\"params\":{\"_meta\":{}}}",
+        ] {
+            match classify_str(frame) {
+                Action::Forward(bytes) => assert_eq!(bytes, frame.as_bytes()),
+                other => panic!("expected forward for {frame}, got {other:?}"),
+            }
+        }
+    }
+    #[test]
+    fn resources_read_without_a_string_uri_is_refused_at_the_guard() {
+        for frame in [
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"id\":1,\"method\":\"resources/read\"}",
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":7}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS);
+                    assert_eq!(f["error"]["message"], "resources/read requires a uri");
+                }
+                other => panic!("expected respond for {frame}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn well_shaped_resources_frames_forward_verbatim() {
+        for frame in [
+            "{\"id\":5,\"method\":\"resources/list\",\"params\":{\"_meta\":{}}}",
+            "{\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://bloch/rollup-board\",\"_meta\":{}}}",
         ] {
             match classify_str(frame) {
                 Action::Forward(bytes) => assert_eq!(bytes, frame.as_bytes()),

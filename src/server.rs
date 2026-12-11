@@ -970,7 +970,8 @@ mod tools {
                 "generation": {"type": "integer", "minimum": 0, "description": "Repo's current fencing generation."},
                 "content_label": e("Claimed label (needs label_evidence).", vec!["sfw", "nsfw"]),
                 "label_evidence": s("Label evidence."),
-                "source_repo": s("Cross-repo source repo; its lane stamps origin_lane.")
+                "source_repo": s("Cross-repo source repo; its lane stamps origin_lane."),
+                "anchors": {"type": "array", "description": "SCIP symbol strings this entry is about (design: docs/journal.md §7). Stamped into the candidate under the propose-time hash binding; validated against the repo's SCIP index at promote (unresolvable anchors are flagged in the journal entry, never silently passed).", "items": {"type": "string"}}
             }), vec!["repo", "agent", "topic", "content", "generation"]),
         annotations = write()
     )]
@@ -987,7 +988,8 @@ mod tools {
                 "reclassify_to": e("Reclassify to.", vec!["sfw", "nsfw"]),
                 "reclassify_evidence": s("Evidence (required with reclassify_to)."),
                 "principal_cert": s("Hex signetcert/1 principal certificate (principal bloch-promoter). Required when the server pins a signet CA; refused on an unconfigured server."),
-                "owner_tap": s("Per-act Owner tap; required only when the server configures a tap code, and then only for cross-lane or reclassification promotions.")
+                "owner_tap": s("Per-act Owner tap; required only when the server configures a tap code, and then only for cross-lane or reclassification promotions."),
+                "supersedes": s("Journal entry filename this promotion supersedes (design: docs/journal.md §4). The superseded entry is never edited; the new entry names it.")
             }), vec!["repo", "file", "to", "promoter", "evidence"]),
         annotations = write()
     )]
@@ -1491,6 +1493,22 @@ impl McpServer {
             agent,
             content
         );
+        // Anchors (design: docs/journal.md §7): SCIP symbol
+        // strings the entry is about, stamped into the
+        // candidate BEFORE the hash binding below computes,
+        // so the binding covers them — an anchor altered
+        // after proposal is a proposal_hash_mismatch at
+        // promote, like any other byte change.
+        let anchors_arg: Vec<String> = args
+            .get("anchors")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let labelled = crate::journal::stamp_anchors(&labelled, &anchors_arg);
         // Hash binding (Owner ruling 2026-12-02): the candidate's
         // bytes are SHA-256-bound in the proposal record itself, so
         // memory_promote can refuse any bytes that differ from the
@@ -1501,6 +1519,7 @@ impl McpServer {
             .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         let result = serde_json::json!({
             "content_label": stamp.content_label.as_str(),
+            "anchors": anchors_arg,
             "content_sha256": proposal_hash,
             "file": fname,
             "generation": repo.generation,
@@ -1740,6 +1759,14 @@ impl McpServer {
                 }
             }
         }
+        // The journal body (design: docs/journal.md §2):
+        // the final candidate bytes, read after every
+        // rewrite above (reclassification re-stamp, signet
+        // binding) — exactly what memory_promote is about
+        // to verify and move.
+        let journal_body = std::fs::read_to_string(&inbox_path).map_err(|_| {
+            String::from(McpRefusal::EntryNotFound(format!("inbox file {}", file)))
+        })?;
         let msg = memory_promote(&repo.root, &file, &to)
             .map_err(|e| String::from(McpRefusal::PromoteFailed(e.to_string())))?;
         if proposed_hash.is_empty() {
@@ -1829,11 +1856,83 @@ impl McpServer {
             f.write_all(attestation_line.as_bytes())
                 .map_err(|e| String::from(McpRefusal::WriteFailed(e.to_string())))?;
         }
-        let result = serde_json::json!({
+        // Journal append (design: docs/journal.md §2): the
+        // promotion is recorded in the repo's append-only
+        // journal as part of this act, carrying the
+        // attestation as front matter. The append happens
+        // only here — after every gate above has passed and
+        // the promotion has landed — so the journal can
+        // never record an act the gates refused, and no
+        // other path writes entries on this face. A journal
+        // failure is named and loud: the promotion stands
+        // (it is attested in the target file), the caller
+        // sees journal_append_failed, and a retry refuses
+        // on the missing inbox file rather than
+        // double-promoting.
+        let journal_stamp = parse_label_frontmatter(&journal_body, repo.lane);
+        let anchors = crate::journal::parse_anchors(&journal_body);
+        let anchor_check = crate::journal::check_anchors(&repo.root, &anchors);
+        let mut attestation_fields: Vec<(String, String)> = Vec::new();
+        for key in [
+            "principal",
+            "cert_key_id",
+            "attestation_sha256",
+            "decide_verdict_id",
+            "signet_attestation",
+            "git_identity",
+            "os_user",
+        ] {
+            if let Some(v) = attestation_json.get(key).and_then(|v| v.as_str()) {
+                attestation_fields.push((key.to_string(), v.to_string()));
+            }
+        }
+        let head = run_git(&repo.root, &["rev-parse", "HEAD"]);
+        let journal_entry = crate::journal::append_promotion(
+            &repo.root,
+            &crate::journal::PromotionRecord {
+                at_epoch: at,
+                target: to.clone(),
+                sha256: promoted_hash.clone(),
+                proposed_sha256: proposed_hash.clone(),
+                promoter: promoter.clone(),
+                origin_lane: journal_stamp.origin_lane.as_str().to_string(),
+                content_label: journal_stamp.content_label.as_str().to_string(),
+                via: "mcp".to_string(),
+                attestation_fields,
+                promote_commit: {
+                    let h = head.trim();
+                    if h.is_empty() {
+                        "none".to_string()
+                    } else {
+                        h.to_string()
+                    }
+                },
+                anchors: anchors.clone(),
+                anchor_check: anchor_check.state.clone(),
+                anchors_verified: anchor_check.verified,
+                anchors_unresolved: anchor_check.unresolved.clone(),
+                env: crate::journal::repo_env(&repo.root),
+                supersedes: arg_str(args, "supersedes"),
+                body: journal_body,
+            },
+        )
+        .map_err(|e| {
+            String::from(McpRefusal::WriteFailed(format!(
+                "journal_append_failed: the promotion landed and is attested in {}, but its journal entry could not be written: {}",
+                to, e
+            )))
+        })?;
+        let mut result = serde_json::json!({
             "attestation": attestation_json,
+            "journal_entry": journal_entry,
             "promoted": msg,
             "repo": repo.name
         });
+        if !anchors.is_empty() {
+            result["anchor_check"] = serde_json::json!(anchor_check.state);
+            result["anchors_unresolved"] = serde_json::json!(anchor_check.unresolved);
+            result["anchors_verified"] = serde_json::json!(anchor_check.verified);
+        }
         let _ = self.rebuild();
         Ok(result)
     }
@@ -3830,6 +3929,106 @@ mod tests {
             result_text(&resp)
         );
         assert!(inbox.join("1700000003-worker-1-unbound.md").exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn promote_appends_journal_entry_with_attestation() {
+        // Design: docs/journal.md §2/§7. A promotion appends
+        // an immutable journal entry carrying the attestation
+        // as front matter; anchors proposed with the entry
+        // ride inside the hash-bound bytes and are checked
+        // against the repo's SCIP index at promote.
+        let fx = fixture();
+        let mut srv = server(&fx);
+        let anchor = "rust-analyzer cargo bloch 0.5.0 bloch/journal#append_promotion().";
+        let resp = call(
+            &mut srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-1", "topic": "journal-seal",
+                "content": "the journal records every promotion",
+                "generation": 3,
+                "anchors": [anchor]
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        let fname = sc["file"].as_str().unwrap().to_string();
+        let proposed_hash = sc["content_sha256"].as_str().unwrap().to_string();
+        assert_eq!(sc["anchors"][0].as_str().unwrap(), anchor);
+        let inbox_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("inbox")
+            .join(&fname);
+
+        // Adversarial: the anchors marker is inside the
+        // hash-bound bytes — editing it after proposal is a
+        // proposal_hash_mismatch, and nothing is journalled
+        // for a refused promotion.
+        let original = fs::read_to_string(&inbox_path).unwrap();
+        assert!(original.contains("bloch:anchors"), "{original}");
+        let tampered = original.replace("append_promotion", "forged_symbol");
+        fs::write(&inbox_path, &tampered).unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(is_error(&resp), "{}", result_text(&resp));
+        assert!(
+            result_text(&resp).contains("proposal_hash_mismatch"),
+            "{}",
+            result_text(&resp)
+        );
+        assert!(
+            !fx.repo_a.join(".ai").join("memory").join("journal").exists(),
+            "a refused promotion must not be journalled"
+        );
+
+        // The untampered promotion lands and is journalled.
+        // repo_a has no SCIP index, so the anchor is recorded
+        // as unverified (no-index), never silently passed.
+        fs::write(&inbox_path, &original).unwrap();
+        let resp = call(
+            &mut srv,
+            "memory_promote",
+            serde_json::json!({
+                "repo": "repo_a", "file": fname, "to": "patterns.md",
+                "promoter": "pax", "evidence": "evidence/gate-run.txt"
+            }),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        let entry_name = sc["journal_entry"].as_str().unwrap().to_string();
+        assert_eq!(sc["anchor_check"].as_str().unwrap(), "no-index");
+        assert_eq!(sc["anchors_verified"], serde_json::json!(false));
+        let entry_path = fx
+            .repo_a
+            .join(".ai")
+            .join("memory")
+            .join("journal")
+            .join(&entry_name);
+        let entry_text = fs::read_to_string(&entry_path).unwrap();
+        assert!(entry_text.contains("kind: promotion"), "{entry_text}");
+        assert!(entry_text.contains("via: mcp"), "{entry_text}");
+        assert!(
+            entry_text.contains(&format!("sha256: {proposed_hash}")),
+            "{entry_text}"
+        );
+        assert!(
+            entry_text.contains("the journal records every promotion"),
+            "{entry_text}"
+        );
+        assert!(entry_text.contains(anchor), "{entry_text}");
+        let report = crate::journal::verify_journal(&fx.repo_a).unwrap();
+        assert_eq!(report.live, 1);
+        assert_eq!(report.folded, 0);
         let _ = fs::remove_dir_all(&fx.base);
     }
 

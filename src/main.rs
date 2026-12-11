@@ -66,6 +66,14 @@ enum Command {
         #[command(subcommand)]
         op: MemoryOp,
     },
+    /// The promotion journal: verify, fold, anchor staleness (design: docs/journal.md)
+    Journal {
+        /// Root of the repository (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[command(subcommand)]
+        op: JournalOp,
+    },
     /// Todo list operations (.ai/todo.md)
     Todo {
         /// Root of the repository (defaults to current directory)
@@ -307,6 +315,36 @@ enum GitOp {
 }
 
 #[derive(clap::Subcommand)]
+enum JournalOp {
+    /// Verify the journal: entry hashes, the seal chain, fold digests
+    Verify,
+    /// Fold old live entries under a new checkpoint entry (nothing is deleted)
+    Fold {
+        /// Newest live promotion entries to keep unfolded
+        #[arg(long, default_value_t = bloch::journal::DEFAULT_FOLD_KEEP)]
+        keep: usize,
+    },
+    /// Anchor staleness between two SCIP indexes, or two commits with an indexer
+    Staleness {
+        /// Base index file (index-file mode; provenance is caller-asserted)
+        #[arg(long)]
+        base_index: Option<PathBuf>,
+        /// Head index file (index-file mode)
+        #[arg(long)]
+        head_index: Option<PathBuf>,
+        /// Base commit (commit mode: the index is generated in a worktree)
+        #[arg(long)]
+        base_commit: Option<String>,
+        /// Head commit (commit mode)
+        #[arg(long)]
+        head_commit: Option<String>,
+        /// Indexer command run inside each commit's worktree (commit mode)
+        #[arg(long)]
+        indexer: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
 enum MemoryOp {
     /// Read a memory file (e.g. `bloch memory get handoff.md`)
     Get {
@@ -477,12 +515,181 @@ fn main() {
                 }
             },
             MemoryOp::Promote { file, to } => match memory_promote(&root, file, to) {
-                Ok(msg) => eprintln!("bloch: {}", msg),
+                Ok(msg) => {
+                    eprintln!("bloch: {}", msg);
+                    // Journal append (design: docs/journal.md
+                    // §2): the CLI face journals its promotions
+                    // too, in marked form (via: cli, no
+                    // attestation arm), so the repo's record
+                    // stays complete. The candidate bytes are
+                    // read back from the archive the promote
+                    // just moved them to.
+                    let archived = mem_dir.join("archive").join(file);
+                    let journaled = std::fs::read_to_string(&archived).and_then(|body| {
+                        let stamp = bloch::parse_label_frontmatter(
+                            &body,
+                            bloch::repo_lane(&root),
+                        );
+                        let bound = bloch::verify_proposal_hash(&body)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+                        let anchors = bloch::journal::parse_anchors(&body);
+                        let check = bloch::journal::check_anchors(&root, &anchors);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let head = bloch::run_git(&root, &["rev-parse", "HEAD"]);
+                        bloch::journal::append_promotion(
+                            &root,
+                            &bloch::journal::PromotionRecord {
+                                at_epoch: now,
+                                target: to.clone(),
+                                sha256: bound.clone(),
+                                proposed_sha256: bound,
+                                promoter: "cli".to_string(),
+                                origin_lane: stamp.origin_lane.as_str().to_string(),
+                                content_label: stamp.content_label.as_str().to_string(),
+                                via: "cli".to_string(),
+                                attestation_fields: vec![(
+                                    "attestation".to_string(),
+                                    "none".to_string(),
+                                )],
+                                promote_commit: {
+                                    let h = head.trim();
+                                    if h.is_empty() {
+                                        "none".to_string()
+                                    } else {
+                                        h.to_string()
+                                    }
+                                },
+                                anchors: anchors.clone(),
+                                anchor_check: check.state.clone(),
+                                anchors_verified: check.verified,
+                                anchors_unresolved: check.unresolved.clone(),
+                                env: bloch::journal::repo_env(&root),
+                                supersedes: None,
+                                body,
+                            },
+                        )
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+                    });
+                    match journaled {
+                        Ok(name) => eprintln!("bloch: journal entry {}", name),
+                        Err(e) => {
+                            eprintln!(
+                                "bloch: journal_append_failed: the promotion landed, but its journal entry could not be written: {}",
+                                e
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 Err(e) => {
                     eprintln!("bloch: error: {}", e);
                     std::process::exit(1);
                 }
             },
+        }
+        return;
+    }
+
+    if let Some(Command::Journal { root, op }) = &args.command {
+        let root = root.canonicalize().unwrap_or(root.clone());
+        match op {
+            JournalOp::Verify => match bloch::journal::verify_journal(&root) {
+                Ok(r) => println!(
+                    "journal ok: {} live, {} folded, {} checkpoints, digest {}",
+                    r.live, r.folded, r.checkpoints, r.digest
+                ),
+                Err(e) => {
+                    eprintln!("bloch: {}", e);
+                    std::process::exit(1);
+                }
+            },
+            JournalOp::Fold { keep } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match bloch::journal::fold_journal(&root, *keep, now) {
+                    Ok((ckpt, moved)) => {
+                        println!("folded {} entries under checkpoint {}", moved, ckpt)
+                    }
+                    Err(e) => {
+                        eprintln!("bloch: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            JournalOp::Staleness {
+                base_index,
+                head_index,
+                base_commit,
+                head_commit,
+                indexer,
+            } => {
+                let mut base_defs: Option<std::collections::HashMap<String, bloch::ScipDefinition>> =
+                    None;
+                let mut head_defs: Option<std::collections::HashMap<String, bloch::ScipDefinition>> =
+                    None;
+                if let (Some(b), Some(h)) = (base_index, head_index) {
+                    // Index-file mode: provenance is the
+                    // caller's assertion; both files' hashes
+                    // are stamped into the output so a mix-up
+                    // stays visible (design §8).
+                    for (label, p) in [("base", b), ("head", h)] {
+                        match std::fs::read(p) {
+                            Ok(bytes) => println!(
+                                "{} index {} sha256 {}",
+                                label,
+                                p.display(),
+                                bloch::content_sha256(&bytes)
+                            ),
+                            Err(e) => {
+                                eprintln!("bloch: cannot read {} index {}: {}", label, p.display(), e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    base_defs = bloch::scip_definitions_at(b);
+                    head_defs = bloch::scip_definitions_at(h);
+                    if base_defs.is_none() || head_defs.is_none() {
+                        eprintln!(
+                            "bloch: journal_staleness_index_unreadable: an index file did not parse or names no symbols"
+                        );
+                        std::process::exit(1);
+                    }
+                } else if let (Some(bc), Some(hc)) = (base_commit, head_commit) {
+                    match bloch::journal::index_for_commit(&root, bc, indexer.as_deref()) {
+                        Ok(d) => base_defs = d,
+                        Err(e) => {
+                            eprintln!("bloch: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    match bloch::journal::index_for_commit(&root, hc, indexer.as_deref()) {
+                        Ok(d) => head_defs = d,
+                        Err(e) => {
+                            eprintln!("bloch: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                let entries = bloch::journal::anchored_entries(&root);
+                if entries.is_empty() {
+                    println!("(no anchored journal entries)");
+                }
+                for (file, anchors) in &entries {
+                    println!("{}", file);
+                    for (anchor, verdict) in bloch::journal::staleness_verdicts(
+                        base_defs.as_ref(),
+                        head_defs.as_ref(),
+                        anchors,
+                    ) {
+                        println!("  {} {}", verdict.render(), anchor);
+                    }
+                }
+            }
         }
         return;
     }
@@ -1160,6 +1367,7 @@ fn main() {
             files: files_map,
             top_defs,
             languages,
+            journal: None,
         };
         match read_memory_cache(&root) {
             Ok(Some(old)) => {
@@ -1242,6 +1450,7 @@ fn main() {
             files: files_map,
             top_defs,
             languages,
+            journal: bloch::journal::journal_cache(&root),
         };
         match write_memory_summary(&root, &cached) {
             Ok(p) => eprintln!("bloch: wrote {}", p.display()),

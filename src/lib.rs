@@ -73,6 +73,9 @@ pub mod editrecord;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
+/// The journal (design: docs/journal.md): the in-repo,
+/// append-only, hash-chained record of promotions.
+pub mod journal;
 /// Outcome-record intake (BL-1): the fleet outcome schema + write gate.
 pub mod outcome;
 /// Roadmap system (v0.2): init, templates, gated task lifecycle, lessons.
@@ -181,6 +184,24 @@ pub struct CachedMap {
     pub top_defs: Vec<(String, String, String, f64)>,
     /// Language breakdown: lang -> file count.
     pub languages: std::collections::HashMap<String, usize>,
+    /// Journal block (design: docs/journal.md §6): counts and
+    /// chain digest of the repo's promotion journal at cache
+    /// time. Absent in caches written before the journal, and
+    /// in repos with no journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<JournalCache>,
+}
+
+/// The journal's derived cache block: entry counts and the
+/// seal-chain digest. Deterministic over an unchanged journal
+/// (no wall-clock data), so twin regenerations agree
+/// byte-for-byte on this block.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct JournalCache {
+    pub live: usize,
+    pub folded: usize,
+    pub checkpoints: usize,
+    pub digest: String,
 }
 
 /// Write a human-readable summary to `.ai/memory/bloch-summary.md`.
@@ -317,6 +338,14 @@ pub fn write_memory_summary(
     // roadmap counts into the summary when the repo has a roadmap.
     if let Some(roadmap_block) = roadmap_summary_for_map(root) {
         out.push_str(&roadmap_block);
+    }
+
+    // Journal section (design: docs/journal.md §6): the
+    // promotion record, regenerated from the journal. The
+    // section carries no wall-clock data, so it is
+    // byte-stable across twin runs over an unchanged tree.
+    if let Some(journal_block) = journal::journal_summary_section(root) {
+        out.push_str(&journal_block);
     }
 
     atomic_write(&path, &out)?;
@@ -2013,7 +2042,7 @@ fn extract_typescript(src: &[u8], is_tsx: bool) -> Result<(Vec<Definition>, Refs
 
 /// Find SCIP index file in repo root.
 /// Checks: .scip/index.scip, index.scip
-fn find_scip_index(root: &Path) -> Option<PathBuf> {
+pub(crate) fn find_scip_index(root: &Path) -> Option<PathBuf> {
     let candidate = "index.scip";
     let path = root.join(".scip").join(candidate);
     if path.is_file() {
@@ -2028,7 +2057,7 @@ fn find_scip_index(root: &Path) -> Option<PathBuf> {
 
 /// Check if SCIP index is stale (older than any source file).
 /// Returns true if stale or if check fails (conservative: prefer tree-sitter).
-fn is_scip_stale(index_path: &Path, root: &Path) -> bool {
+pub(crate) fn is_scip_stale(index_path: &Path, root: &Path) -> bool {
     let index_mtime = match std::fs::metadata(index_path).and_then(|m| m.modified()) {
         Ok(t) => t,
         Err(_) => return true,
@@ -2237,6 +2266,98 @@ pub fn read_scip_index(root: &Path) -> Option<HashMap<String, ScipFileData>> {
     }
 
     Some(per_file)
+}
+
+/// One SCIP symbol's definition site: the file and range of
+/// its Definition-role occurrence (design: docs/journal.md
+/// §8). Symbols known to the index only through
+/// SymbolInformation carry the document path and an empty
+/// range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScipDefinition {
+    pub path: String,
+    pub range: Vec<i32>,
+}
+
+/// Parse a SCIP index from raw bytes into symbol ->
+/// definition site. `None` on unparseable bytes or an index
+/// with no symbols at all.
+pub fn scip_definitions_from_bytes(data: &[u8]) -> Option<HashMap<String, ScipDefinition>> {
+    let index: scip::types::Index = protobuf::Message::parse_from_bytes(data).ok()?;
+    let mut defs: HashMap<String, ScipDefinition> = HashMap::new();
+    for doc in &index.documents {
+        for si in &doc.symbols {
+            if !si.symbol.is_empty() {
+                defs.entry(si.symbol.clone()).or_insert_with(|| ScipDefinition {
+                    path: doc.relative_path.clone(),
+                    range: Vec::new(),
+                });
+            }
+        }
+    }
+    for doc in &index.documents {
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() {
+                continue;
+            }
+            if (occ.symbol_roles & scip::types::SymbolRole::Definition as i32) != 0 {
+                let e = defs
+                    .entry(occ.symbol.clone())
+                    .or_insert_with(|| ScipDefinition {
+                        path: doc.relative_path.clone(),
+                        range: Vec::new(),
+                    });
+                if e.range.is_empty() {
+                    e.path = doc.relative_path.clone();
+                    e.range = occ.range.clone();
+                }
+            }
+        }
+    }
+    if defs.is_empty() {
+        None
+    } else {
+        Some(defs)
+    }
+}
+
+/// Definition map from an index file at an explicit path.
+pub fn scip_definitions_at(index_path: &Path) -> Option<HashMap<String, ScipDefinition>> {
+    let data = std::fs::read(index_path).ok()?;
+    scip_definitions_from_bytes(&data)
+}
+
+/// Validate an index against the source tree it claims to
+/// describe: every document must exist and every definition
+/// range must fit inside its document's line count. A
+/// wrong-commit index presented as current fails here — its
+/// deleted files are missing and its ranges overrun the
+/// shorter files of the other commit (docs/journal.md §8).
+pub fn validate_scip_index_against_tree(data: &[u8], root: &Path) -> Result<(), String> {
+    let index: scip::types::Index = protobuf::Message::parse_from_bytes(data)
+        .map_err(|e| format!("journal_staleness_index_mismatch: unparseable index: {}", e))?;
+    for doc in &index.documents {
+        let path = root.join(&doc.relative_path);
+        let text = std::fs::read_to_string(&path).map_err(|_| {
+            format!(
+                "journal_staleness_index_mismatch: index names document {} absent from the tree",
+                doc.relative_path
+            )
+        })?;
+        let lines = text.lines().count() as i32;
+        for occ in &doc.occurrences {
+            if (occ.symbol_roles & scip::types::SymbolRole::Definition as i32) != 0
+                && !occ.range.is_empty()
+                && occ.range[0] > lines
+            {
+                return Err(format!(
+                    "journal_staleness_index_mismatch: definition of {} at {} line {} overruns the tree's {} lines",
+                    occ.symbol, doc.relative_path, occ.range[0], lines
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_ruby_fastlane(text: &str) -> Vec<Definition> {
@@ -2849,6 +2970,10 @@ pub fn memory_read(root: &Path) -> String {
             }
         }
     }
+    // Journal tail (design: docs/journal.md §10): the
+    // record of promotions rides the session-start read
+    // after the curated files.
+    out.push_str(&journal::journal_read_tail(root));
     out
 }
 
@@ -4115,6 +4240,7 @@ mod tests {
             files: std::collections::HashMap::new(),
             top_defs: Vec::new(),
             languages: std::collections::HashMap::new(),
+            journal: None,
         };
         let result = write_memory_cache(&evil_root, &cached);
         assert!(result.is_err());
@@ -4138,6 +4264,7 @@ mod tests {
             files: std::collections::HashMap::new(),
             top_defs: Vec::new(),
             languages: std::collections::HashMap::new(),
+            journal: None,
         };
 
         let path = write_memory_cache(&tmp, &cached).unwrap();
@@ -4385,6 +4512,7 @@ object Singleton {
             files: std::collections::HashMap::new(),
             top_defs: Vec::new(),
             languages: std::collections::HashMap::new(),
+            journal: None,
         };
         write_memory_cache(&tmp, &cached).unwrap();
         let result = read_memory_cache(&tmp).unwrap();

@@ -8,6 +8,16 @@
 #
 # Estate pins: nixpkgs pinned to the same revision across the estate
 # (proven by phlow's flake.lock, 2026-12-02).
+#
+# Journal tranche (design: docs/journal.md §9, 2026-12-10): the
+# devShell also pins rust-analyzer, the scip-rust indexer, so
+# anchor semantics are indexer-version-stable across machines
+# and time. The record-seal checker pin is a NAMED GAP: the
+# checker (record_seal_check, ~/workspace/record-integrity-
+# 20261209/checker/) has no fetchable repo home yet, so it
+# cannot be a flake input; the pin lands when it gets one.
+# scip-lua is likewise not in nixpkgs; Lua repos take it as a
+# flake input from its own home (diver precedent).
 {
   description = "bloch — estate memory-promotion MCP server (Bloch sphere gate)";
 
@@ -26,6 +36,7 @@
           rustc
           rustfmt
           clippy
+          rust-analyzer
         ];
         buildInputs = with pkgs; [ ];
       };

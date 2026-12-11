@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Fleet shape cure (2026-12-11): agent card invocation now names the installed member `/opt/bloch/bin/bloch` (was `~/.cargo/bin/bloch`); `Cargo.lock` committed (was absent on main) and the fleet `rust-toolchain.toml` pin added (nightly-2026-10-30). The regenerated card + restamped server.json staged uncommitted in the primo mirror by the fleet sweep are untouched by this cure; the /opt card already names the /opt path. No code change.
+
 ### Added
 - Edit-record store (Engram NEW-1, storey 1; Owner ruling 2026-12-08, redirected from a standalone MCP into a bloch module the same day): a governed store of model-facing fact records — subject surface forms, answer payload, provenance, and a birth label stamp — in one JSON document (`src/editrecord.rs`). Five MCP tools (`editrecord_add`, `editrecord_replace`, `editrecord_remove`, `editrecord_list`, `editrecord_match`; surface 14 -> 19) and a mirroring CLI face (`bloch editrecord --store <file> add|replace|remove|list|match`; `bloch serve --edit-records <file>` wires the tools). Labels are decided at write by the existing `decide_content_label`; a record whose decided label is nsfw is refused (`nsfw_label_refused`), and a store file holding one is refused at load as corrupt. `editrecord_match` is verbatim-subject match over a trailing policy window (512 chars, a store policy constant, never a caller parameter) and returns policy-rendered injection strings. Storey 1 only: no hidden-state keys, no embeddings, no logit access. The agent card gains the derived `edit-records` capability entry.
 

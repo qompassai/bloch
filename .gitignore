@@ -1,6 +1,5 @@
 # Rust build artifacts
 /target/
-Cargo.lock
 
 # SCIP indexes (generated build artifacts)
 index.scip

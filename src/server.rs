@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
-    Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    GetPromptRequestParams, GetPromptResponse, Implementation, ListPromptsResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
     ServerCapabilities, ServerConfig as RmcpServerConfig, Tool,
 };
@@ -2550,6 +2551,7 @@ impl ServerHandler for BlochHandler {
         let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
             .build();
         let mut extensions = ExtensionCapabilities::new();
         extensions.insert(
@@ -2608,6 +2610,47 @@ impl ServerHandler for BlochHandler {
                 format!("render task failed: {join}"),
                 None,
             )),
+        }
+    }
+
+    /// Prompts primitive pilot (conventions audit §4, Owner ruling
+    /// 2026-12-12): the three user-invoked workflows mirrored from
+    /// the local-bloch skill. Every call is recorded in the
+    /// prompts-invocation ledger — the pilot's measurement
+    /// instrument (see [`crate::prompts`]).
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListPromptsResult, ErrorData> {
+        crate::prompts::record_invocation(
+            "prompts/list",
+            None,
+            crate::prompts::client_label(&context).as_deref(),
+        );
+        Ok(ListPromptsResult {
+            prompts: crate::prompts::prompt_definitions(),
+            ..Default::default()
+        })
+    }
+
+    /// An unknown prompt, a missing required argument, or a
+    /// non-string argument is a typed refusal (`invalid_params`) —
+    /// the gate working, not an obstacle to route around.
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetPromptResponse, ErrorData> {
+        crate::prompts::record_invocation(
+            "prompts/get",
+            Some(&request.name),
+            crate::prompts::client_label(&context).as_deref(),
+        );
+        let args = request.arguments.unwrap_or_default();
+        match crate::prompts::render_prompt(&request.name, &args) {
+            Ok(result) => Ok(result.into()),
+            Err(e) => Err(ErrorData::invalid_params(e.to_string(), None)),
         }
     }
 

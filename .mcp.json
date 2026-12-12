@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bloch": {
+      "command": "/opt/bloch/bin/bloch",
+      "args": [
+        "serve"
+      ]
+    }
+  }
+}

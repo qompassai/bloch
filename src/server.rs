@@ -1170,9 +1170,321 @@ pub fn tool_definitions() -> serde_json::Value {
                     );
                 }
             }
+            // Structured outputs (conventions audit §2, adopted
+            // per-consumer 2026-12-12): the record surfaces — the
+            // read tools whose payloads machine consumers parse —
+            // declare an output schema; their results already ride
+            // as `structuredContent`. Declaring here, the single
+            // source the rmcp conversion reads, keeps the served
+            // surface identical. Write tools stay undeclared until
+            // a consumer is named for them.
+            let name = tool
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if let Some(schema) = record_output_schema(&name) {
+                if let Some(obj) = tool.as_object_mut() {
+                    obj.insert("outputSchema".to_string(), schema);
+                }
+            }
         }
     }
     definitions
+}
+
+/// An object schema from a properties document, a required list,
+/// and an openness flag.
+fn props_schema(
+    properties: serde_json::Value,
+    required: &[&str],
+    additional: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": additional,
+    })
+}
+
+fn tracker_output_schema() -> serde_json::Value {
+    use serde_json::json;
+    // Two branch shapes (tracker present / absent): the required
+    // core is what both branches emit; the rest is typed.
+    props_schema(
+        json!({
+            "done": {"type": "integer"},
+            "gated_percent": {"type": "number"},
+            "generation": {"type": "integer"},
+            "has_tracker": {"type": "boolean"},
+            "overclaims": {"type": "array", "items": {"type": "string"}},
+            "repo": {"type": "string"},
+            "sections": {"type": "array", "items": props_schema(
+                json!({
+                    "done": {"type": "integer"},
+                    "doing": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "open": {"type": "integer"},
+                }),
+                &["done", "doing", "name", "open"],
+                false,
+            )},
+            "total": {"type": "integer"},
+            "uncited_done": {"type": "integer"},
+        }),
+        &["generation", "has_tracker", "repo"],
+        false,
+    )
+}
+
+fn roadmap_output_schema() -> serde_json::Value {
+    use serde_json::json;
+    props_schema(
+        json!({
+            "current_phase": {"type": ["integer", "null"]},
+            "green": {"type": "integer"},
+            "kind": {"type": "string"},
+            "lane": {"type": "string"},
+            "live_attempts": {"type": "array", "items": props_schema(
+                json!({
+                    "agent": {"type": "string"},
+                    "elapsed_secs": {"type": ["integer", "null"]},
+                    "started_ts": {"type": "string"},
+                    "task": {"type": "string"},
+                }),
+                &["agent", "elapsed_secs", "started_ts", "task"],
+                false,
+            )},
+            "next_open": {
+                "type": ["object", "null"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                },
+                "required": ["id", "title"],
+                "additionalProperties": false,
+            },
+            "percent_green": {"type": "number"},
+            "phases": {"type": "array", "items": props_schema(
+                json!({
+                    "green": {"type": "integer"},
+                    "phase": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "total": {"type": "integer"},
+                }),
+                &["green", "phase", "title", "total"],
+                false,
+            )},
+            "recent_lessons": {"type": "array", "items": {"type": "object"}},
+            "repo": {"type": "string"},
+            "total": {"type": "integer"},
+        }),
+        &[
+            "current_phase",
+            "green",
+            "kind",
+            "lane",
+            "live_attempts",
+            "next_open",
+            "percent_green",
+            "phases",
+            "repo",
+            "total",
+        ],
+        false,
+    )
+}
+
+fn editrecord_output_schema() -> serde_json::Value {
+    use serde_json::json;
+    // The record struct carries more fields than the stable core
+    // below (timestamps, label history); the core is typed and the
+    // schema stays open for the remainder.
+    props_schema(
+        json!({
+            "id": {"type": "string"},
+            "subjects": {"type": "array", "items": {"type": "string"}},
+            "answer": {"type": "string"},
+            "source": {"type": "string"},
+            "origin_lane": {"type": "string"},
+            "content_label": {"type": "string"},
+            "evidence": {"type": "string"},
+        }),
+        &["id", "subjects", "answer", "source"],
+        true,
+    )
+}
+
+/// Output schemas for bloch's record surfaces (see
+/// [`tool_definitions`]). Each derives from the payload its
+/// handler already emits; union payloads fix the always-present
+/// core as `required` and type the rest. `None` for every other
+/// tool: no named machine consumer, no schema.
+fn record_output_schema(name: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let s = || json!({"type": "string"});
+    let i = || json!({"type": "integer"});
+    let sa = || json!({"type": "array", "items": {"type": "string"}});
+    match name {
+        "memory_search" => Some(props_schema(
+            json!({"results": {"type": "array", "items": props_schema(
+                json!({
+                    "content_label": s(), "id": s(), "origin_lane": s(), "repo": s(),
+                    "rel": s(), "scope": s(), "snippet": s(), "state": s(),
+                    "subject": s(), "title": s(),
+                }),
+                &[
+                    "content_label", "id", "origin_lane", "repo", "rel", "scope",
+                    "snippet", "state", "subject", "title",
+                ],
+                false,
+            )}}),
+            &["results"],
+            false,
+        )),
+        "memory_get" => Some(props_schema(
+            json!({
+                "content_label": s(), "evidence": s(), "id": s(), "origin_lane": s(),
+                "rel": s(), "repo": s(), "scope": s(), "state": s(), "subject": s(),
+                "superseded_by": s(), "text": s(), "title": s(),
+            }),
+            &[
+                "content_label",
+                "evidence",
+                "id",
+                "origin_lane",
+                "rel",
+                "repo",
+                "scope",
+                "state",
+                "subject",
+                "text",
+                "title",
+            ],
+            false,
+        )),
+        "tracker_state" => Some(tracker_output_schema()),
+        "tracker_rollup" => Some(props_schema(
+            json!({"repos": {"type": "array", "items": tracker_output_schema()}}),
+            &["repos"],
+            false,
+        )),
+        "idea_lookup" => Some(props_schema(
+            json!({
+                "found": {"type": "boolean"},
+                "idea": props_schema(
+                    json!({
+                        "aliases": sa(), "home": s(), "id": s(),
+                        "state": s(), "statement": s(),
+                    }),
+                    &["aliases", "home", "id", "state", "statement"],
+                    false,
+                ),
+                "query": s(),
+            }),
+            &["found"],
+            false,
+        )),
+        "lessons_search" => Some(props_schema(
+            json!({
+                "aggregates": props_schema(
+                    json!({
+                        "attempts_total": i(),
+                        "fails_total": i(),
+                        "mean_time_to_green_by_kind": {"type": "array", "items": props_schema(
+                            json!({
+                                "kind": s(),
+                                "mean_time_to_green_secs": {"type": "number"},
+                                "tasks": i(),
+                            }),
+                            &["kind", "mean_time_to_green_secs", "tasks"],
+                            false,
+                        )},
+                    }),
+                    &["attempts_total", "fails_total", "mean_time_to_green_by_kind"],
+                    false,
+                ),
+                "matches": {"type": "array", "items": props_schema(
+                    json!({
+                        "content_label": s(), "id": s(), "origin_lane": s(), "repo": s(),
+                        "scope": s(), "snippet": s(), "source": s(), "subject": s(),
+                        "task": s(),
+                    }),
+                    &[
+                        "content_label", "id", "origin_lane", "repo", "scope",
+                        "snippet", "source", "subject", "task",
+                    ],
+                    false,
+                )},
+            }),
+            &["aggregates", "matches"],
+            false,
+        )),
+        "lessons_lineage" => Some(props_schema(
+            json!({
+                "count": i(),
+                "key": s(),
+                "lessons": {"type": "array", "items": {"type": "object"}},
+                "question": {"type": "string", "enum": ["signature", "skill"]},
+                "returned": i(),
+                "tasks": sa(),
+            }),
+            &["count", "key", "lessons", "question", "returned", "tasks"],
+            false,
+        )),
+        "roadmap_state" => Some(roadmap_output_schema()),
+        "roadmap_rollup" => Some(props_schema(
+            json!({"repos": {"type": "array", "items": roadmap_output_schema()}}),
+            &["repos"],
+            false,
+        )),
+        "outcome_list" => Some(props_schema(
+            json!({
+                "count": i(),
+                "returned": i(),
+                "outcomes": {"type": "array", "items": props_schema(
+                    json!({
+                        "outcome_id": s(), "server": s(), "asked": s(),
+                        "produced": {"type": "array"},
+                        "result": s(), "verification": s(),
+                        "cost": {"type": "object"},
+                        "skills": sa(), "task": s(),
+                    }),
+                    &["outcome_id", "server", "asked", "result", "verification"],
+                    true,
+                )},
+            }),
+            &["count", "returned", "outcomes"],
+            false,
+        )),
+        "editrecord_list" => Some(props_schema(
+            json!({
+                "count": i(),
+                "records": {"type": "array", "items": editrecord_output_schema()},
+            }),
+            &["count", "records"],
+            false,
+        )),
+        "editrecord_match" => Some(props_schema(
+            json!({
+                "count": i(),
+                "window_chars": i(),
+                "matches": {"type": "array", "items": props_schema(
+                    json!({
+                        "record": editrecord_output_schema(),
+                        "matched_subject": s(),
+                        "injection": s(),
+                    }),
+                    &["record", "matched_subject", "injection"],
+                    false,
+                )},
+            }),
+            &["count", "window_chars", "matches"],
+            false,
+        )),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2951,6 +3263,88 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
+    }
+
+    #[test]
+    fn record_tools_declare_output_schemas() {
+        // Structured outputs (audit §2, per-consumer): exactly the
+        // twelve record surfaces declare a schema; the seven write
+        // tools stay undeclared.
+        let tools = tool_definitions();
+        let tools = tools.as_array().unwrap();
+        let declared: Vec<&str> = tools
+            .iter()
+            .filter(|t| t.get("outputSchema").is_some())
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(declared.len(), 12, "{declared:?}");
+        for expected in [
+            "memory_search",
+            "memory_get",
+            "tracker_state",
+            "tracker_rollup",
+            "idea_lookup",
+            "lessons_search",
+            "lessons_lineage",
+            "roadmap_state",
+            "roadmap_rollup",
+            "outcome_list",
+            "editrecord_list",
+            "editrecord_match",
+        ] {
+            assert!(
+                declared.contains(&expected),
+                "missing schema for {expected}"
+            );
+            let schema = &tools.iter().find(|t| t["name"] == expected).unwrap()["outputSchema"];
+            assert_eq!(
+                schema["type"], "object",
+                "{expected} schema is an object schema"
+            );
+            assert!(schema["required"].as_array().is_some_and(|r| !r.is_empty()));
+        }
+        // The rmcp conversion carries the declarations to the
+        // served surface — the wire cannot drift from the defs.
+        let served = rmcp_tools().unwrap();
+        assert_eq!(
+            served.iter().filter(|t| t.output_schema.is_some()).count(),
+            12,
+            "served tools carrying output_schema"
+        );
+    }
+
+    #[test]
+    fn tracker_payload_conforms_to_its_declared_schema() {
+        // The declared schema must describe the payload the handler
+        // actually emits: every required key present, no payload
+        // key undeclared.
+        let fx = fixture();
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "tracker_state",
+            serde_json::json!({"repo": "repo_a"}),
+        );
+        assert!(!is_error(&resp));
+        let payload = &resp["result"]["structuredContent"];
+        let tools = tool_definitions();
+        let schema = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "tracker_state")
+            .unwrap()["outputSchema"];
+        for req in schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(payload.get(key).is_some(), "required key {key} in payload");
+        }
+        for key in payload.as_object().unwrap().keys() {
+            assert!(
+                schema["properties"].get(key).is_some(),
+                "payload key {key} declared in schema"
+            );
+        }
+        let _ = fs::remove_dir_all(&fx.base);
     }
 
     /// Canonical JSON (object keys sorted recursively) for

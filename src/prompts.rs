@@ -334,10 +334,12 @@ mod tests {
     }
 
     fn body_of(result: &GetPromptResult) -> String {
-        match &result.messages[0].content {
-            rmcp::model::ContentBlock::TextContent(t) => t.text.clone(),
-            other => panic!("expected text content, got {other:?}"),
-        }
+        result.messages[0]
+            .content
+            .as_text()
+            .expect("prompt body is text content")
+            .text
+            .clone()
     }
 
     // --- validation half ---

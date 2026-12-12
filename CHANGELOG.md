@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Prompts primitive pilot (Conventions audit §4; Owner ruling 2026-12-12: "Expose prompts — one server as pilot"): bloch advertises the MCP `prompts` capability and serves exactly three prompts — `file-a-lesson`, `recall-memory`, `reclassify-memory` — the user-invoked workflows of the bloch skill of record (`local-bloch`), rendered from that workflow text under lane law (birth metadata, the closed label set, hash binding, refusals read by name, the Owner-tap scope). Unknown prompts and missing or non-string arguments refuse as typed `invalid_params`. Every `prompts/list` and `prompts/get` appends one JSON line (ts_epoch, method, prompt name, client name+version from the request `_meta`; argument values never recorded) to `$XDG_DATA_HOME/bloch/prompts-ledger.jsonl` — the consumption instrument whose 30-day census (review 2027-01-11) decides whether prompts stay bloch-only or widen across the fleet. Gunsmith was the other candidate and lost on evidence: its surface is lane-internal gate machinery, not person-invoked workflows.
+
 ### Fixed
 - Fleet shape cure (2026-12-11): agent card invocation now names the installed member `/opt/bloch/bin/bloch` (was `~/.cargo/bin/bloch`); `Cargo.lock` committed (was absent on main) and the fleet `rust-toolchain.toml` pin added (nightly-2026-10-30). The regenerated card + restamped server.json staged uncommitted in the primo mirror by the fleet sweep are untouched by this cure; the /opt card already names the /opt path. No code change.
 

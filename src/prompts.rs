@@ -30,7 +30,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rmcp::model::{GetPromptResult, Prompt, PromptArgument, PromptMessage, Role};
+use rmcp::model::{
+    GetPromptResult, Prompt, PromptArgument, PromptMessage, RequestMetaObject, Role,
+};
 use rmcp::service::RequestContext;
 use rmcp::RoleServer;
 use serde_json::{Map, Value};
@@ -306,9 +308,17 @@ fn record_invocation_at(
     writeln!(file, "{entry}")
 }
 
-/// The client label for the ledger: implementation name + version
-/// from the session's `initialize`, when the peer has presented it.
-pub fn client_label(context: &RequestContext<RoleServer>) -> Option<String> {
+/// The client label for the ledger: implementation name + version.
+/// The modern era carries client identity per request in `_meta`
+/// (`io.modelcontextprotocol/clientInfo`) — the primary source; the
+/// `initialize`-era peer info is the fallback.
+pub fn client_label(
+    meta: Option<&RequestMetaObject>,
+    context: &RequestContext<RoleServer>,
+) -> Option<String> {
+    if let Some(info) = meta.and_then(|m| m.client_info()) {
+        return Some(format!("{} {}", info.name, info.version));
+    }
     context
         .peer
         .peer_info()

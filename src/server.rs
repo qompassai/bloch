@@ -2620,14 +2620,13 @@ impl ServerHandler for BlochHandler {
     /// instrument (see [`crate::prompts`]).
     async fn list_prompts(
         &self,
-        request: Option<PaginatedRequestParams>,
+        _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListPromptsResult, ErrorData> {
-        let meta = request.as_ref().and_then(|r| r.meta.as_ref());
         crate::prompts::record_invocation(
             "prompts/list",
             None,
-            crate::prompts::client_label(meta, &context).as_deref(),
+            crate::prompts::client_label(Some(&context.meta), &context).as_deref(),
         );
         Ok(ListPromptsResult {
             prompts: crate::prompts::prompt_definitions(),
@@ -2646,7 +2645,7 @@ impl ServerHandler for BlochHandler {
         crate::prompts::record_invocation(
             "prompts/get",
             Some(&request.name),
-            crate::prompts::client_label(request.meta.as_ref(), &context).as_deref(),
+            crate::prompts::client_label(Some(&context.meta), &context).as_deref(),
         );
         let args = request.arguments.unwrap_or_default();
         match crate::prompts::render_prompt(&request.name, &args) {

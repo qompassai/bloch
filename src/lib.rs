@@ -75,6 +75,10 @@ pub mod editrecord;
 pub mod guard;
 /// Outcome-record intake (BL-1): the fleet outcome schema + write gate.
 pub mod outcome;
+/// Prompts primitive pilot (conventions audit §4): the three
+/// user-invoked workflows mirrored from the local-bloch skill,
+/// plus the prompts-invocation ledger that measures their use.
+pub mod prompts;
 /// Roadmap system (v0.2): init, templates, gated task lifecycle, lessons.
 pub mod roadmap;
 /// MCP server (v0.3, SPEC §8): fleet memory/roadmap/lessons over stdio.

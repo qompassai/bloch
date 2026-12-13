@@ -22,7 +22,7 @@ name = "bloch"
 path = "src/main.rs"
 
 [workspace]
-members = ["crates/blochs-derive"]
+members = ["crates/blochs-derive", "crates/sgmem"]
 
 [dependencies]
 mcp-derive = { package = "blochs-derive", version = "0.1.0", path = "crates/blochs-derive" }

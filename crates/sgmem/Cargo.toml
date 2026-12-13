@@ -1,0 +1,8 @@
+[package]
+name = "sgmem"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+description = "State-Grouped Task Memory, Phase 1 grouping core (Part A of the estate design)"
+
+[dependencies]

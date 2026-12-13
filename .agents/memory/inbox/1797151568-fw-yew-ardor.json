@@ -1,0 +1,10 @@
+{
+  "format": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-yew-20261212",
+  "content_label": "sfw",
+  "repo": "ardor",
+  "title": "yew-web-app scaffold added + build-gate PASS (W2 Yew lane)",
+  "evidence": "~/workspace/rust-framework-templates-20261212/W2-Yew-RECORD.md",
+  "roadmap_delta": "ardor — scaffold added (ardor/scaffolds/yew-web-app/, core/surface workspace) + build-gate result PASS (BUILD_RC=0, TEST_RC=0; 12 tests passed / 0 failed: core unit 5, core adversarial 5, surface SSR render 2)",
+  "body": "Scaffold commit 4b7a1ab on branch pax/fw-yew-20261212. Core crate framework-free (grep gate PASS on the [dependencies] section); surface pins yew =0.23.0 (feature ssr) + tokio =1.54.2; the surface tests render the app headlessly via the documented ServerRenderer SSR route. No .ai/roadmap.md item in ardor matches this work."
+}

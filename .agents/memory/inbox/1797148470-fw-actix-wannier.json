@@ -1,0 +1,8 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w1-actix-20261212",
+  "content_label": "sfw",
+  "target_repo": "wannier",
+  "content": "Wannier cell added: cells/rust/templates/actix/web-service (33 files, freeze 502ad5e9941171ac87df9a9f1fa1726ce665725bd1328403f7fdf5dc5ab8d4a3), registered in catalogue.yml with ancestor cells/rust freeze re-pin (Amendment A1) and entry-count re-pin 84->85 in the same commit. Branch pax/fw-actix-20261212 tip cd438e4cedcded599c54467128e36561bb150bfb, pushed, read-back verified. Gates: pin test PASS, full suite 46/0, verify on fresh render RC=0 (28 files identical), freeze must-fail control TRIPPED.",
+  "evidence": ["~/workspace/rust-framework-templates-20261212/W1-Actix-RECORD.md", "primo seat /mnt/bulk2/pax-scratch/fw-actix-20261212/wannier-gates2.log"]
+}

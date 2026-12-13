@@ -1,0 +1,6 @@
+origin_lane: opportunity-closures-20261212 (coordinator, item 12 point-tracks-baseline closure)
+content_label: census regenerable-inside classification must verify tracked-ness — a __pycache__ directory inside a worktree seat can be committed repo content, not regenerable cache
+evidence_pointers:
+  - ~/workspace/point-tracks-baseline-20261211/RECORD.md (sealed PRESENT 00d11665e3ae427773d7f0c31c38aab57351501ceb2236b2db480e704dcd7181) — the closure that found it
+  - ~/workspace/pax-keep-second-pass-20261212/per-seat-table.tsv — point-tracks-baseline-20261211 row classifying __pycache__ 52,982 B as regenerable-inside
+content: During the point-tracks-baseline closure, removing the census-classified regenerable path wt/crates/torogao-geofunc/tools/__pycache__ (52,982 B) dirtied a clean landed worktree: its three .pyc files are TRACKED at HEAD (git ls-files lists all three). The removal was reverted byte-clean via git checkout on the exact path and the closure completed with freed = 0 B. Lesson for census harnesses: a regenerable-inside classification over a git worktree seat must intersect candidate paths with git ls-files (tracked = never regenerable) before the bytes are counted as freeable or any free is executed. Name-pattern classification (__pycache__, target/) is not sufficient inside worktrees.

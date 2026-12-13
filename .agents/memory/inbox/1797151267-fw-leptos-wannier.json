@@ -1,0 +1,11 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-leptos-20261212",
+  "content_label": "sfw",
+  "target_repo": "wannier",
+  "content": "Wannier cell added: cells/rust/templates/leptos/web-app (cell commit 7cf0a52c64e01e2597057e8b447f8eb48a2d5b04, 33 files, freeze 0eed6eb332a6bb680743d25f515a2b758decc07b17ae34b97c9a4269988120c7); registration commit f87007292e5028b94a5a54104537a46da2aa8798 re-pins the cells/rust ancestor freeze 6c684750\u2026 -> 1cfef705\u2026 and the catalogue entry count 94 -> 95. Gates (job fw-leptos-gates-20261212): catalogue pin test PASS, full suite 46 passed / 0 failed, wannier copy render 29 files, wannier verify RC=0 zero drift, freeze must-fail control TRIPPED (WNR-FREEZE). Roadmap delta: wannier \u2014 cell added / catalogue pins updated.",
+  "evidence": [
+    "~/workspace/rust-framework-templates-20261212/W2-Leptos-RECORD.md",
+    "primo seat /mnt/bulk2/pax-scratch/fw-leptos-20261212/"
+  ]
+}

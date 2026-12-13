@@ -1,0 +1,11 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-leptos-20261212",
+  "content_label": "sfw",
+  "target_repo": "boudoir",
+  "content": "Boudoir link-record enrolled: fw-leptos (link-record/1, kind downstream-reference) at catalogue/templates/fw-leptos.json, freeze sha256 cb0a1307579768e9b23e2da2ff4ff9faa4fada3cadcfb0dcf29c6321de89f6da; enrolment commit b5925be10c5fda78f55b318b0ff70bb09e98549a with the A3.1 pin SWEEP (catalogue total 289 -> 290 at five sites, links 22 -> 23, downstream-reference 15 -> 16, each with a naming comment). Gates: shipped_catalogue_conforms PASS (checked=290), full suite 130 passed / 0 failed, wrong-hash refusal control TRIPPED (RC=101). Roadmap delta: boudoir \u2014 link-record enrolled.",
+  "evidence": [
+    "~/workspace/rust-framework-templates-20261212/W2-Leptos-RECORD.md",
+    "primo seat /mnt/bulk2/pax-scratch/fw-leptos-20261212/"
+  ]
+}

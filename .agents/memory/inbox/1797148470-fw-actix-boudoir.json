@@ -1,0 +1,8 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w1-actix-20261212",
+  "content_label": "sfw",
+  "target_repo": "boudoir",
+  "content": "Boudoir link-record enrolled: fw-actix (family cookbook, format link-record/1, freeze f1cc59f65d0f5a9308c7de5354a0b0fdd3f3f2277f36870565907d19c88662e6), filed by the store at catalogue/templates/fw-actix.json. Count pins bumped 281->282 (totals), 14->15 (links), 7->8 (downstream-reference), each with a naming comment. Branch pax/fw-actix-20261212 tip a1a4c5c7482f47a54978eaab63bff0028b58e25d, pushed, read-back verified. Gates: full suite 130 passed / 0 failed (REAL_FULL_RC=0); wrong-hash refusal control TRIPPED (BDR-FREEZE refusal on tampered sha256).",
+  "evidence": ["~/workspace/rust-framework-templates-20261212/W1-Actix-RECORD.md", "primo seat /mnt/bulk2/pax-scratch/fw-actix-20261212/boudoir-gates3.log"]
+}

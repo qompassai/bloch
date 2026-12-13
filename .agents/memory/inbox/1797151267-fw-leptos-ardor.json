@@ -1,0 +1,11 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-leptos-20261212",
+  "content_label": "sfw",
+  "target_repo": "ardor",
+  "content": "Ardor scaffold added: ardor/scaffolds/leptos-web-app/ (14 files) \u2014 framework-free core crate leptos-web-app-core (bounded in-memory item store, typed errors, 3 unit + 4 adversarial tests) + surface crate leptos-web-app-surface pinning leptos =0.8.23 (features ssr) with App/ItemRow components and 3 headless SSR tests via RenderHtml::to_html incl. an HTML-escaping adversarial test. Branch pax/fw-leptos-20261212 tip c1d0b03a52c0ad92a20b6d7b848e4cad83a1df77. Build gate (broker, cargo 12 GiB, job fw-leptos-build-20261212): BUILD_RC=0, TEST_RC=0, 10 passed / 0 failed, core grep gate PASS, lockfile 182 packages. Roadmap delta: ardor \u2014 scaffold added + build-gate PASS.",
+  "evidence": [
+    "~/workspace/rust-framework-templates-20261212/W2-Leptos-RECORD.md",
+    "primo seat /mnt/bulk2/pax-scratch/fw-leptos-20261212/"
+  ]
+}

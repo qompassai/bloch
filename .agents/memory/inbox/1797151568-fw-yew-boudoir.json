@@ -1,0 +1,10 @@
+{
+  "format": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-yew-20261212",
+  "content_label": "sfw",
+  "repo": "boudoir",
+  "title": "fw-yew link-record enrolled (W2 Yew lane)",
+  "evidence": "~/workspace/rust-framework-templates-20261212/W2-Yew-RECORD.md",
+  "roadmap_delta": "boudoir — link-record enrolled (fw-yew, catalogue/templates/fw-yew.json; catalogue total 289 -> 290; link-record count 22 -> 23; downstream-reference count 15 -> 16 in tests/gates.rs, swept at seven sites per Amendment A3.1)",
+  "body": "Enrolment commit a42edfd on branch pax/fw-yew-20261212; freeze sha256 fb5368e117a46cfcbc956177b845dc6ce014ff3c795e4ed81d86837c98fa9a4e. Gates: shipped_catalogue_conforms PASS (checked=290), full suite 130 passed / 0 failed, wrong-hash refusal control TRIPPED (tampered sha256 refused, RC=101). No .ai/roadmap.md item in boudoir matches this work."
+}

@@ -1,0 +1,5 @@
+# Candidate — record hashes of record should be machine-generated, never transcribed
+
+Lesson from the SCIP recipe batch landing (2026-12-12, record ~/workspace/scip-recipe-landing-20261212/RECORD.md): the rollout record (~/workspace/scip-recipe-rollout-20261212/RECORD.md) carries Qompass/hackerone's branch tip as 09baa87e3178e0271d9c39c7d5f7c5bd6cc1b2e7 in both its P1 and P3 tables; the branch's true tip on primo is 09baa87e3178e0271d9c39c7d1f7c5bd6cc1b2e7 — a single-character discrepancy at index 25 (5 vs 1). The branch's content gates all pass (diff exactly .gitignore + justfile; standard recipe blob hashes), but under the landing brief's tip-match gate the repo is HELD until the Owner clears the discrepancy. A one-character transcription slip in a hash of record is indistinguishable from a substituted branch at gate time.
+
+Reusable form: any hash written into a record as a gate input should be pasted from tool output in the same act that produced it (or the record should carry the generating command), and landing gates should treat a single-character mismatch plus fully-passing content gates as a named record-defect class, not a silent pass.

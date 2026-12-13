@@ -1,0 +1,8 @@
+{
+  "tool": "memory_propose",
+  "origin_lane": "rust-framework-templates-w1-actix-20261212",
+  "content_label": "sfw",
+  "target_repo": "ardor",
+  "content": "Ardor scaffold added: scaffolds/actix-web-service/ (14 files) — framework-free core crate (bounded in-memory item store, typed errors, 9 tests incl. adversarial) + surface crate pinning actix-web =4.23.0 (4 headless route tests via actix_web::test). Branch pax/fw-actix-20261212 tip 3da7c1cb5b054a4ba70e41f3d07236a02e99a969, pushed, read-back verified. Build gate (broker, cargo 12 GiB): BUILD_RC=0, TEST_RC=0, 13 passed / 0 failed, grep gate PASS. Lesson banked in the local-actix skill: a foreign error type cannot impl ResponseError in the surface crate (E0117 orphan rule) — wrap in a surface-owned newtype.",
+  "evidence": ["~/workspace/rust-framework-templates-20261212/W1-Actix-RECORD.md", "primo seat /mnt/bulk2/pax-scratch/fw-actix-20261212/build-gate2.log"]
+}

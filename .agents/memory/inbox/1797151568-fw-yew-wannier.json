@@ -1,0 +1,10 @@
+{
+  "format": "memory_propose",
+  "origin_lane": "rust-framework-templates-w2-yew-20261212",
+  "content_label": "sfw",
+  "repo": "wannier",
+  "title": "Yew web-app cell added + catalogue pins updated (W2 Yew lane)",
+  "evidence": "~/workspace/rust-framework-templates-20261212/W2-Yew-RECORD.md",
+  "roadmap_delta": "wannier — cell added (cells/rust/templates/yew/web-app) + catalogue pins updated (new entry freeze 10a348604ab98559e4b2de4763a2d0717a38f4766d28736b5e58ed432af67798; ancestor cells/rust freeze re-pinned 6c684750e769a368c2693a604fc4fc4bb6ddded74f9b625b891acfcacedd2859 -> 559fac9c5a390995ef72ba2b376a6bcc171b9a7ac5862e49b53054d19de390b6; entry count 94 -> 95)",
+  "body": "Cell commit f5b2861836878e03a2e2e83dc250eb4e7ac53e3d, registration commit bbed399 on branch pax/fw-yew-20261212. Gates: catalogue pin test PASS, full suite 46 passed / 0 failed, wannier verify RC=0 (29 files, zero drift), freeze must-fail control TRIPPED (WNR-FREEZE refusal on a one-byte mutant). No .ai/roadmap.md item in wannier matches this work."
+}

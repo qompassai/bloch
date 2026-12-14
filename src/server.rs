@@ -1457,6 +1457,26 @@ fn claim_json(c: &crate::claims::Claim) -> serde_json::Value {
 impl McpServer {
     /// Build a server: guard every root, load policy, build the index.
     pub fn new(config: ServerConfig) -> Result<McpServer> {
+        let policy = Self::load_policy(&config);
+        let index = FleetIndex::build(&config, &policy)?;
+        let chunks = crate::index::ChunkIndex::build(
+            &index.entries,
+            &config.roots,
+            config.index_dir.clone(),
+        );
+        Ok(McpServer {
+            chunks,
+            config,
+            index,
+            policy,
+        })
+    }
+
+    /// Load the policy + board-export leases from the configured
+    /// files — the parse [`McpServer::new`] performs at startup.
+    /// A missing or unreadable file contributes nothing, exactly
+    /// as at startup.
+    fn load_policy(config: &ServerConfig) -> AppaPolicy {
         let mut policy = AppaPolicy::default();
         if let Some(path) = &config.policy_path {
             if let Ok(text) = std::fs::read_to_string(path) {
@@ -1475,18 +1495,31 @@ impl McpServer {
                 }
             }
         }
-        let index = FleetIndex::build(&config, &policy)?;
-        let chunks = crate::index::ChunkIndex::build(
-            &index.entries,
-            &config.roots,
-            config.index_dir.clone(),
-        );
-        Ok(McpServer {
-            chunks,
-            config,
-            index,
-            policy,
-        })
+        policy
+    }
+
+    /// Re-read the policy + lease files so leases issued after
+    /// this process started are honoured without a restart (the
+    /// `--leases` file is the attention board's export, written by
+    /// phlow's `flow_attention_lease`; a serve process started
+    /// before issuance would otherwise never see the lease).
+    /// Fail-closed: when a configured file cannot be read, the
+    /// in-memory policy is kept — no new authority can appear from
+    /// a failed read, and in-memory leases still expire by the
+    /// clock check in the propose gate.
+    fn refresh_policy(&mut self) {
+        if self.config.policy_path.is_none() && self.config.leases_path.is_none() {
+            return;
+        }
+        for path in [&self.config.policy_path, &self.config.leases_path]
+            .into_iter()
+            .flatten()
+        {
+            if std::fs::read_to_string(path).is_err() {
+                return;
+            }
+        }
+        self.policy = Self::load_policy(&self.config);
     }
 
     /// Rebuild the index from the files (M1 rebuild proof + post-write
@@ -1895,6 +1928,9 @@ impl McpServer {
     }
 
     fn tool_memory_propose(&mut self, args: &serde_json::Value) -> ToolResult {
+        // Leases are issued out-of-band (the board export); pick
+        // up any issued since this process started before gating.
+        self.refresh_policy();
         let repo = self.repo_required(args)?.clone();
         let agent = arg_str(args, "agent").ok_or_else(|| {
             String::from(McpRefusal::InvalidParams(
@@ -5575,6 +5611,105 @@ evidence: cap control fixture
             "{}",
             result_text(&resp)
         );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+
+    fn server_with_leases(fx: &Fixture, leases: &PathBuf) -> McpServer {
+        McpServer::new(ServerConfig {
+            index_dir: None,
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: Some(leases.clone()),
+            policy_path: None,
+            outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
+            seats_path: None,
+            facts_path: None,
+            roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+            signet: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn propose_honours_lease_written_after_startup() {
+        // The board export is written out-of-band (phlow's
+        // flow_attention_lease) after the serve process starts;
+        // the propose gate must pick it up without a restart.
+        let fx = fixture();
+        let leases = fx.base.join("leases.txt");
+        fs::write(&leases, "# board export (empty)\n").unwrap();
+        let mut srv = server_with_leases(&fx, &leases);
+        let args = serde_json::json!({
+            "repo": "repo_a", "agent": "worker-9", "topic": "late-lease",
+            "content": "finding under a late lease", "generation": 3
+        });
+        let resp = call(&mut srv, "memory_propose", args.clone());
+        assert!(
+            result_text(&resp).contains("lease_required"),
+            "{}",
+            result_text(&resp)
+        );
+        let future = now_epoch() + 3600;
+        fs::write(&leases, format!("lease repo_a worker-9 3 {future}\n")).unwrap();
+        let resp = call(&mut srv, "memory_propose", args);
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn propose_refuses_lease_revoked_after_startup() {
+        // The export is the issuer's live artefact: a lease line
+        // removed from it stops being honoured by the next call.
+        let fx = fixture();
+        let leases = fx.base.join("leases.txt");
+        let future = now_epoch() + 3600;
+        fs::write(&leases, format!("lease repo_a worker-9 3 {future}\n")).unwrap();
+        let mut srv = server_with_leases(&fx, &leases);
+        let args = serde_json::json!({
+            "repo": "repo_a", "agent": "worker-9", "topic": "revoked-lease",
+            "content": "finding before revocation", "generation": 3
+        });
+        let resp = call(&mut srv, "memory_propose", args.clone());
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        fs::write(&leases, "# board export (revoked)\n").unwrap();
+        let resp = call(&mut srv, "memory_propose", args);
+        assert!(
+            result_text(&resp).contains("lease_required"),
+            "{}",
+            result_text(&resp)
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn propose_fails_closed_on_tampered_leases_file() {
+        // Adversarial: the export is rewritten with a malformed
+        // lease line (non-numeric generation/expiry). The parse
+        // drops it, the gate fails closed, nothing is written.
+        let fx = fixture();
+        let leases = fx.base.join("leases.txt");
+        let future = now_epoch() + 3600;
+        fs::write(&leases, format!("lease repo_a worker-9 3 {future}\n")).unwrap();
+        let mut srv = server_with_leases(&fx, &leases);
+        fs::write(&leases, "lease repo_a worker-9 three tomorrow\n").unwrap();
+        let inbox = fx.repo_a.join(".ai").join("memory").join("inbox");
+        let before = fs::read_dir(&inbox).unwrap().count();
+        let resp = call(
+            &mut srv,
+            "memory_propose",
+            serde_json::json!({
+                "repo": "repo_a", "agent": "worker-9", "topic": "tampered",
+                "content": "must not land", "generation": 3
+            }),
+        );
+        assert!(
+            result_text(&resp).contains("lease_required"),
+            "{}",
+            result_text(&resp)
+        );
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), before);
         let _ = fs::remove_dir_all(&fx.base);
     }
 

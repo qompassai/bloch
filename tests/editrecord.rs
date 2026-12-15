@@ -25,7 +25,7 @@ fn tmp_dir(name: &str) -> PathBuf {
 fn tool_definitions_carry_the_five_editrecord_tools() {
     let defs = bloch::server::tool_definitions();
     let tools = defs.as_array().expect("tool definitions array");
-    assert_eq!(tools.len(), 21, "the bloch surface is 21 tools");
+    assert_eq!(tools.len(), 22, "the bloch surface is 22 tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))

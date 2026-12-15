@@ -99,6 +99,7 @@ fn build_fleet(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 
 fn fixture_config(repo_a: &Path, repo_b: &Path, outcomes: &Path) -> ServerConfig {
     ServerConfig {
+        index_dir: None,
         board_path: None,
         edit_records_path: None,
         ideas_path: None,

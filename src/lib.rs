@@ -77,6 +77,7 @@ pub mod editrecord;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
+pub mod index;
 /// Outcome-record intake (BL-1): the fleet outcome schema + write gate.
 pub mod outcome;
 /// Prompts primitive pilot (conventions audit §4): the three

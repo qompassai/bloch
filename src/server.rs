@@ -168,6 +168,11 @@ pub struct ServerConfig {
     pub board_path: Option<PathBuf>,
     /// Idea register file (IDEAS.md) for idea_lookup / idea_register.
     pub ideas_path: Option<PathBuf>,
+    /// Chunk-index store dir (B2): the persistent ledger lives
+    /// here. `None` = in-memory index (tests, one-shot CLI
+    /// faces); the serve path passes the resolved default
+    /// (`~/.local/share/bloch/index`).
+    pub index_dir: Option<PathBuf>,
     /// Extra file with `lease ...` lines (the board's lease export).
     pub leases_path: Option<PathBuf>,
     /// appa.toml-style policy file.
@@ -205,6 +210,26 @@ pub fn guard_root(root: &Path) -> Result<PathBuf> {
         }
     }
     Ok(canonical)
+}
+
+/// A repo's HEAD commit, for provenance surfaces. None when
+/// the root is not a git work tree or git is unavailable.
+fn git_head(root: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn repo_name_of(root: &Path) -> String {
@@ -955,7 +980,7 @@ fn snippet(text: &str, tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tool surface (19 tools, annotations from birth)
+// Tool surface (22 tools, annotations from birth)
 // ---------------------------------------------------------------------------
 
 mod tools {
@@ -1045,6 +1070,16 @@ mod tools {
         annotations = read()
     )]
         MemoryExplain,
+        /// Read. Fleet memory status: the chunk-index census (files indexed, chunks, files re-chunked vs ledger-reused by the last build, the store path), per-repo HEAD commits, and the claims census for the caller's clearance (total, current, unresolved supersession edges) plus the global ingest-refusal count.
+        #[tool(
+        name = "memory_status",
+        schema = obj(json!({
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec![]),
+        annotations = read()
+    )]
+        MemoryStatus,
         /// Write, inbox only. File a memory entry into a repo's .ai/memory/inbox. Requires the repo's current fencing generation + a live MATE lease. Cannot promote, touch promoted entries, or CHECKLIST.md. Nsfw content into a general-lane repo refused (lane wall). The filed candidate is SHA-256 hash-bound at propose time (bloch:content_sha256 marker in the record; the hash is returned as content_sha256).
         #[tool(
         name = "memory_propose",
@@ -1267,6 +1302,9 @@ pub fn tool_definitions() -> serde_json::Value {
 
 /// The MCP server: config + policy + a rebuildable index over the files.
 pub struct McpServer {
+    /// Persistent chunk index over the memory entries (B2):
+    /// heading-aware chunks + the content-hash ledger.
+    pub chunks: crate::index::ChunkIndex,
     /// Server configuration.
     pub config: ServerConfig,
     /// The current index projection.
@@ -1336,7 +1374,13 @@ impl McpServer {
             }
         }
         let index = FleetIndex::build(&config, &policy)?;
+        let chunks = crate::index::ChunkIndex::build(
+            &index.entries,
+            &config.roots,
+            config.index_dir.clone(),
+        );
         Ok(McpServer {
+            chunks,
             config,
             index,
             policy,
@@ -1347,6 +1391,11 @@ impl McpServer {
     /// refresh). Identical files → identical answers.
     pub fn rebuild(&mut self) -> Result<()> {
         self.index = FleetIndex::build(&self.config, &self.policy)?;
+        self.chunks = crate::index::ChunkIndex::build(
+            &self.index.entries,
+            &self.config.roots,
+            self.config.index_dir.clone(),
+        );
         Ok(())
     }
 
@@ -1383,6 +1432,7 @@ impl McpServer {
             "memory_get" => self.tool_memory_get(args),
             "memory_claims" => self.tool_memory_claims(args),
             "memory_explain" => self.tool_memory_explain(args),
+            "memory_status" => self.tool_memory_status(args),
             "memory_propose" => self.tool_memory_propose(args),
             "memory_promote" => self.tool_memory_promote(args),
             "tracker_state" => self.tool_tracker_state(args),
@@ -1422,8 +1472,17 @@ impl McpServer {
         let repo_filter = arg_str(args, "repo");
         let state_filter = arg_str(args, "state");
         let limit = arg_limit(args);
-        let mut results = Vec::new();
-        for e in &self.index.entries {
+        // B2: ranked over the persistent chunk index. An entry
+        // whose best chunk contains every query token ranks by
+        // that chunk's occurrence score and carries the chunk's
+        // line range as provenance; an entry matching only under
+        // the legacy whole-text conjunction (tokens spread over
+        // the file, or living in the title/path) still serves,
+        // ranked after every chunk hit. Filters and lane law are
+        // unchanged from the pre-B2 surface.
+        let mut chunk_hits: Vec<(u32, usize, serde_json::Value)> = Vec::new();
+        let mut fallback_hits: Vec<(u32, usize, serde_json::Value)> = Vec::new();
+        for (i, e) in self.index.entries.iter().enumerate() {
             if !clearance.can_see(e.label.content_label) {
                 continue;
             }
@@ -1444,26 +1503,48 @@ impl McpServer {
             if e.superseded_by.is_some() && state_filter.is_none() {
                 continue;
             }
-            let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
-            if !text_matches(&hay, &tokens) {
-                continue;
-            }
-            results.push(serde_json::json!({
+            let base = serde_json::json!({
                 "content_label": e.label.content_label.as_str(),
                 "id": e.id,
                 "origin_lane": e.label.origin_lane.as_str(),
                 "repo": e.repo,
                 "rel": e.rel,
                 "scope": e.scope.as_str(),
-                "snippet": snippet(&e.text, &tokens),
                 "state": e.state,
                 "subject": e.subject,
                 "title": e.title,
-            }));
-            if results.len() >= limit {
-                break;
+            });
+            if let Some((score, chunk)) = self.chunks.best_chunk(&e.id, &tokens) {
+                let mut v = base;
+                v["lines"] =
+                    serde_json::json!(format!("L{}-L{}", chunk.start_line, chunk.end_line));
+                v["score"] = serde_json::json!(score);
+                v["snippet"] = serde_json::json!(snippet(&chunk.text, &tokens));
+                chunk_hits.push((score, i, v));
+                continue;
+            }
+            let hay = format!("{} {} {} {}", e.title, e.repo, e.rel, e.text);
+            if text_matches(&hay, &tokens) {
+                let lc = hay.to_ascii_lowercase();
+                let score: u32 = tokens
+                    .iter()
+                    .map(|t| lc.matches(t.as_str()).count() as u32)
+                    .sum();
+                let mut v = base;
+                v["lines"] = serde_json::Value::Null;
+                v["score"] = serde_json::json!(score);
+                v["snippet"] = serde_json::json!(snippet(&e.text, &tokens));
+                fallback_hits.push((score, i, v));
             }
         }
+        chunk_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        fallback_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut results: Vec<serde_json::Value> = chunk_hits
+            .into_iter()
+            .chain(fallback_hits)
+            .map(|(_, _, v)| v)
+            .collect();
+        results.truncate(limit);
         Ok(serde_json::json!({"results": results}))
     }
 
@@ -1646,6 +1727,61 @@ impl McpServer {
             "claim": claim_json(claim),
             "ancestors": ancestors,
             "descendants": descendants,
+        }))
+    }
+
+    fn tool_memory_status(&mut self, args: &serde_json::Value) -> ToolResult {
+        let clearance = self.clearance_for(args);
+        let repos: Vec<serde_json::Value> = self
+            .index
+            .repos
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "head": git_head(&r.root),
+                    "name": r.name,
+                })
+            })
+            .collect();
+        // Claims census is visibility-scoped: a general caller
+        // never learns restricted counts. The refusal count is
+        // a global ingest-health metric (a count, no ids).
+        let mut id_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for c in &self.index.claims {
+            *id_counts.entry(c.id.as_str()).or_default() += 1;
+        }
+        let visible: Vec<&crate::claims::Claim> = self
+            .index
+            .claims
+            .iter()
+            .filter(|c| clearance.can_see(c.label.content_label))
+            .collect();
+        let unresolved_edges = visible
+            .iter()
+            .filter(|c| match &c.supersedes {
+                Some(t) => id_counts.get(t.as_str()).copied().unwrap_or(0) != 1,
+                None => false,
+            })
+            .count();
+        Ok(serde_json::json!({
+            "chunks": self.chunks.chunks.len(),
+            "claims": {
+                "current": visible.iter().filter(|c| c.superseded_by.is_empty()).count(),
+                "refusals": self.index.claim_refusals.len(),
+                "total": visible.len(),
+                "unresolved_edges": unresolved_edges,
+            },
+            "entries": self.index.entries.len(),
+            "files_indexed": self.chunks.file_count(),
+            "rebuilt_files": self.chunks.rebuilt_files,
+            "repos": repos,
+            "reused_files": self.chunks.reused_files,
+            "store_path": self
+                .chunks
+                .store_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
         }))
     }
 
@@ -3157,6 +3293,7 @@ mod tests {
         let policy_path = fx.base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
             leases_path: None,
@@ -3216,7 +3353,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -3231,6 +3368,7 @@ mod tests {
             "memory_get",
             "memory_claims",
             "memory_explain",
+            "memory_status",
             "memory_propose",
             "memory_promote",
             "tracker_state",
@@ -3576,6 +3714,7 @@ mod tests {
         let fx = fixture();
         write_claims(&fx.repo_a, &["{\"id\": 7}".to_string()]);
         let cfg = ServerConfig {
+            index_dir: None,
             board_path: None,
             ideas_path: None,
             leases_path: None,
@@ -3616,6 +3755,79 @@ mod tests {
         srv.rebuild().unwrap();
         let after = call(&mut srv, "memory_search", q);
         assert_eq!(before, after, "rebuild must not change answers");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- chunk index (B2) ---------------------------------------------------
+
+    #[test]
+    fn memory_status_reports_index_and_claims() {
+        let fx = fixture();
+        write_claims(
+            &fx.repo_a,
+            &[claim_line("s-1", None, ""), claim_line("s-2", None, "")],
+        );
+        let mut srv = server(&fx);
+        let resp = call(&mut srv, "memory_status", serde_json::json!({}));
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        assert!(sc["files_indexed"].as_u64().unwrap() >= 1, "{sc}");
+        assert!(sc["chunks"].as_u64().unwrap() >= 1, "{sc}");
+        assert_eq!(sc["claims"]["total"], 2);
+        assert_eq!(sc["claims"]["current"], 2);
+        assert!(
+            sc["store_path"].is_null(),
+            "fixture servers run in-memory: {sc}"
+        );
+        assert_eq!(sc["repos"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn search_results_carry_chunk_provenance() {
+        let fx = fixture();
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "memory_search",
+            serde_json::json!({"query": "widget sprocket"}),
+        );
+        assert!(!is_error(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        let first = &sc["results"][0];
+        let lines = first["lines"].as_str().expect("chunk hit carries lines");
+        assert!(lines.starts_with('L'), "{lines}");
+        assert!(first["score"].as_u64().unwrap() >= 2, "{first}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn chunk_store_reuse_and_dump_determinism() {
+        let fx = fixture();
+        let store = fx.base.join("chunk-store");
+        let cfg = |dir: &Path| ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            index_dir: Some(dir.to_path_buf()),
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: None,
+            edit_records_path: None,
+            roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
+            signet: None,
+        };
+        // Cold store A: everything is re-chunked.
+        let srv_a = McpServer::new(cfg(&store)).unwrap();
+        assert!(srv_a.chunks.rebuilt_files > 0);
+        // Cold store B over the same fleet: identical dump —
+        // the determinism contract across independent builds.
+        let store_b = fx.base.join("chunk-store-b");
+        let srv_b = McpServer::new(cfg(&store_b)).unwrap();
+        assert_eq!(srv_a.chunks.dump_hash(), srv_b.chunks.dump_hash());
+        // Warm store A: nothing re-chunked, same dump.
+        let srv_a2 = McpServer::new(cfg(&store)).unwrap();
+        assert_eq!(srv_a2.chunks.rebuilt_files, 0);
+        assert_eq!(srv_a.chunks.dump_hash(), srv_a2.chunks.dump_hash());
         let _ = fs::remove_dir_all(&fx.base);
     }
 
@@ -4011,6 +4223,7 @@ mod tests {
         let policy_path = base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            index_dir: None,
             board_path: None,
             ideas_path: None,
             leases_path: None,
@@ -4403,6 +4616,7 @@ mod tests {
         )
         .unwrap();
         McpServer::new(ServerConfig {
+            index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
             leases_path: None,
@@ -4864,6 +5078,7 @@ evidence: cap control fixture
         );
         fs::write(mem.join("lessons.md"), &body).unwrap();
         let mut srv = McpServer::new(ServerConfig {
+            index_dir: None,
             board_path: None,
             ideas_path: None,
             leases_path: None,

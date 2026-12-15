@@ -342,6 +342,16 @@ enum MemoryOp {
         #[arg(long)]
         all: bool,
     },
+    /// Memory status for this repo: chunk-index census, claims
+    /// census, canonical dump hash (memory-index × bloch B2)
+    Status,
+    /// Print the canonical chunk-index dump hash for this repo
+    /// (the determinism contract); --full prints the dump itself
+    Dump {
+        /// Print the full canonical dump instead of its hash
+        #[arg(long)]
+        full: bool,
+    },
     /// Read INDEX.md and current.md (session-start helper, bounded)
     Read,
     /// Write a timestamped inbox entry
@@ -376,6 +386,30 @@ fn embedded_manifest() -> serde_json::Result<serde_json::Value> {
         "server_json": server_json,
         "agent_card": agent_card,
     }))
+}
+
+/// Build the one-root server the memory status/dump faces
+/// read from (B2). Uses the resolved default chunk store, so
+/// the CLI and the serve path share one ledger.
+fn memory_status_server(root: &std::path::Path) -> bloch::server::McpServer {
+    let config = bloch::server::ServerConfig {
+        board_path: None,
+        ideas_path: None,
+        index_dir: bloch::index::default_store_dir(),
+        leases_path: None,
+        policy_path: None,
+        outcomes_path: None,
+        edit_records_path: None,
+        roots: vec![root.to_path_buf()],
+        signet: None,
+    };
+    match bloch::server::McpServer::new(config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bloch: error: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -558,6 +592,37 @@ fn main() {
                             }
                         }
                     }
+                }
+            }
+            MemoryOp::Status => {
+                let srv = memory_status_server(&root);
+                println!("entries: {}", srv.index.entries.len());
+                println!("files indexed: {}", srv.chunks.file_count());
+                println!("chunks: {}", srv.chunks.chunks.len());
+                println!("rebuilt files: {}", srv.chunks.rebuilt_files);
+                println!("reused files: {}", srv.chunks.reused_files);
+                println!(
+                    "claims: {} ({} current, {} refusals)",
+                    srv.index.claims.len(),
+                    srv.index
+                        .claims
+                        .iter()
+                        .filter(|c| c.superseded_by.is_empty())
+                        .count(),
+                    srv.index.claim_refusals.len()
+                );
+                println!("dump sha256: {}", srv.chunks.dump_hash());
+                match &srv.chunks.store_path {
+                    Some(path) => println!("store: {}", path.display()),
+                    None => println!("store: (in-memory)"),
+                }
+            }
+            MemoryOp::Dump { full } => {
+                let srv = memory_status_server(&root);
+                if *full {
+                    print!("{}", srv.chunks.canonical_dump());
+                } else {
+                    println!("{}", srv.chunks.dump_hash());
                 }
             }
             MemoryOp::Inbox {
@@ -946,6 +1011,7 @@ fn main() {
             policy_path: policy.clone(),
             outcomes_path: outcomes.clone(),
             edit_records_path: edit_records.clone(),
+            index_dir: bloch::index::default_store_dir(),
             roots,
             signet,
         };

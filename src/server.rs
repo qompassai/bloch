@@ -389,6 +389,16 @@ pub struct LineageIndex {
 /// Two builds over the same files produce identical query answers.
 #[derive(Debug, Clone)]
 pub struct FleetIndex {
+    /// Ingested claims (memory-index × bloch build, B1): the
+    /// structured-fact layer over the registered repos'
+    /// claims.jsonl files, birth-labelled at ingest, supersession
+    /// resolved. Sorted by (repo, origin_file, line) — the
+    /// canonical source order the B2 dump renders.
+    pub claims: Vec<crate::claims::Claim>,
+    /// Claims refused at ingest, by name (B1). Carried in the
+    /// index so a refusal is surfaced (memory_status), never a
+    /// silent drop.
+    pub claim_refusals: Vec<crate::claims::ClaimRefusal>,
     /// Indexed memory entries.
     pub entries: Vec<MemoryEntry>,
     /// Indexed ideas.
@@ -631,6 +641,8 @@ impl FleetIndex {
     pub fn build(config: &ServerConfig, policy: &AppaPolicy) -> Result<FleetIndex> {
         let mut repos: Vec<FleetRepo> = Vec::new();
         let mut entries: Vec<MemoryEntry> = Vec::new();
+        let mut claims: Vec<crate::claims::Claim> = Vec::new();
+        let mut claim_refusals: Vec<crate::claims::ClaimRefusal> = Vec::new();
         let mut lessons: Vec<LessonEntry> = Vec::new();
         // (repo, task, signature, content label) of fail events, the
         // evidence for lesson→derived_from→signature edges.
@@ -751,6 +763,29 @@ impl FleetIndex {
             }
             entries.extend(repo_entries.iter().cloned());
 
+            // Claims (B1): this repo's claims.jsonl, resolved
+            // through the one agent-home seam. A malformed line
+            // fails the build — fail-closed, because the file is
+            // evidence and a corrupt line is never a silent skip
+            // (the outcome-store rule).
+            if let Some(cpath) = crate::claims::claims_file_for(&root) {
+                let rel = cpath
+                    .strip_prefix(&root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let text = std::fs::read_to_string(&cpath).map_err(|e| {
+                    crate::BlochError::GitFailed(format!(
+                        "claims ingest failed: {name}:{rel}: unreadable: {e}"
+                    ))
+                })?;
+                let (mut repo_claims, mut repo_refusals) =
+                    crate::claims::parse_claims_file(&name, &rel, &text, lane).map_err(|e| {
+                        crate::BlochError::GitFailed(format!("claims ingest failed: {e}"))
+                    })?;
+                claims.append(&mut repo_claims);
+                claim_refusals.append(&mut repo_refusals);
+            }
+
             // Tracker.
             let tracker = std::fs::read_to_string(root.join("CHECKLIST.md"))
                 .ok()
@@ -849,7 +884,30 @@ impl FleetIndex {
             }
         }
 
+        // Claims resolution (B1): canonical source order, then
+        // supersession. A cycle fails the build (corrupt data,
+        // named); ambiguous-target edges stay unstamped and are
+        // counted in memory_status, never guessed.
+        claims.sort_by(|a, b| {
+            (a.repo.as_str(), a.origin_file.as_str(), a.line).cmp(&(
+                b.repo.as_str(),
+                b.origin_file.as_str(),
+                b.line,
+            ))
+        });
+        claim_refusals.sort_by(|a, b| {
+            (a.repo.as_str(), a.file.as_str(), a.line).cmp(&(
+                b.repo.as_str(),
+                b.file.as_str(),
+                b.line,
+            ))
+        });
+        crate::claims::resolve_supersession(&mut claims)
+            .map_err(|e| crate::BlochError::GitFailed(format!("claims ingest failed: {e}")))?;
+
         Ok(FleetIndex {
+            claims,
+            claim_refusals,
             entries,
             ideas,
             lessons,
@@ -960,6 +1018,33 @@ mod tools {
         annotations = read()
     )]
         MemoryGet,
+        /// Read. Structured claims (claims.jsonl) across registered repos, lane-filtered server-side (nsfw hidden from general-only callers). Default serves current truth only: superseded claims are excluded unless include_superseded is set; every claim carries its supersession state (supersedes / superseded_by).
+        #[tool(
+        name = "memory_claims",
+        schema = obj(json!({
+                "subject": s("Subject filter (exact)."),
+                "predicate": s("Predicate filter (exact)."),
+                "repo": s("Repo filter"),
+                "include_superseded": {"type": "boolean", "description": "Serve superseded claims too (default false: current truth only)."},
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+            }), vec![]),
+        annotations = read()
+    )]
+        MemoryClaims,
+        /// Read. One claim by id, with its full supersession chain (ancestors via supersedes, descendants via superseded_by) and its source provenance — the "how do you know that?" surface. Lane law is per-hop: an invisible hop ends the walk without being named. An id matching several claims is refused by name (claim_id_ambiguous) unless repo narrows it to one.
+        #[tool(
+        name = "memory_explain",
+        schema = obj(json!({
+                "claim_id": s("Claim id (from memory_claims)."),
+                "repo": s("Repo filter (disambiguates a colliding id)."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec!["claim_id"]),
+        annotations = read()
+    )]
+        MemoryExplain,
         /// Write, inbox only. File a memory entry into a repo's .ai/memory/inbox. Requires the repo's current fencing generation + a live MATE lease. Cannot promote, touch promoted entries, or CHECKLIST.md. Nsfw content into a general-lane repo refused (lane wall). The filed candidate is SHA-256 hash-bound at propose time (bloch:content_sha256 marker in the record; the hash is returned as content_sha256).
         #[tool(
         name = "memory_propose",
@@ -1153,7 +1238,7 @@ mod tools {
     }
 }
 
-/// The 19 tool definitions with full schemas and MCP annotations.
+/// The 21 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
     let mut definitions = tools::Tool::definitions();
     // MCP Apps (SEP-1865): `tracker_rollup` is the rollup board's
@@ -1203,6 +1288,30 @@ fn arg_limit(args: &serde_json::Value) -> usize {
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(1, SEARCH_LIMIT_MAX))
         .unwrap_or(20)
+}
+
+/// Render one claim for the wire: the recorded fact, its
+/// supersession state, and its ingest provenance (repo, origin
+/// file + line, birth label).
+fn claim_json(c: &crate::claims::Claim) -> serde_json::Value {
+    serde_json::json!({
+        "confidence": c.confidence,
+        "content_label": c.label.content_label.as_str(),
+        "evidence": c.label.evidence,
+        "id": c.id,
+        "kind": c.kind,
+        "line": c.line,
+        "origin_file": c.origin_file,
+        "origin_lane": c.label.origin_lane.as_str(),
+        "predicate": c.predicate,
+        "recorded_at": c.recorded_at,
+        "repo": c.repo,
+        "source": c.source,
+        "subject": c.subject,
+        "superseded_by": c.superseded_by,
+        "supersedes": c.supersedes,
+        "value": c.value,
+    })
 }
 
 impl McpServer {
@@ -1272,6 +1381,8 @@ impl McpServer {
         match name {
             "memory_search" => self.tool_memory_search(args),
             "memory_get" => self.tool_memory_get(args),
+            "memory_claims" => self.tool_memory_claims(args),
+            "memory_explain" => self.tool_memory_explain(args),
             "memory_propose" => self.tool_memory_propose(args),
             "memory_promote" => self.tool_memory_promote(args),
             "tracker_state" => self.tool_tracker_state(args),
@@ -1392,6 +1503,150 @@ impl McpServer {
             value["superseded_by"] = serde_json::json!(target);
         }
         Ok(value)
+    }
+
+    fn tool_memory_claims(&mut self, args: &serde_json::Value) -> ToolResult {
+        let clearance = self.clearance_for(args);
+        let subject_filter = arg_str(args, "subject");
+        let predicate_filter = arg_str(args, "predicate");
+        let repo_filter = arg_str(args, "repo");
+        let include_superseded = args
+            .get("include_superseded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let limit = arg_limit(args);
+        let mut total = 0usize;
+        let mut results = Vec::new();
+        for c in &self.index.claims {
+            if !clearance.can_see(c.label.content_label) {
+                continue;
+            }
+            if let Some(s) = &subject_filter {
+                if &c.subject != s {
+                    continue;
+                }
+            }
+            if let Some(p) = &predicate_filter {
+                if &c.predicate != p {
+                    continue;
+                }
+            }
+            if let Some(r) = &repo_filter {
+                if &c.repo != r {
+                    continue;
+                }
+            }
+            if !include_superseded && !c.superseded_by.is_empty() {
+                continue;
+            }
+            total += 1;
+            if results.len() < limit {
+                results.push(claim_json(c));
+            }
+        }
+        Ok(serde_json::json!({"claims": results, "total": total}))
+    }
+
+    fn tool_memory_explain(&mut self, args: &serde_json::Value) -> ToolResult {
+        let claim_id = arg_str(args, "claim_id").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'claim_id'".to_string(),
+            ))
+        })?;
+        let clearance = self.clearance_for(args);
+        let repo_filter = arg_str(args, "repo");
+        let all_instances: Vec<&crate::claims::Claim> = self
+            .index
+            .claims
+            .iter()
+            .filter(|c| c.id == claim_id)
+            .filter(|c| repo_filter.as_deref().map(|r| r == c.repo).unwrap_or(true))
+            .collect();
+        // Ambiguity is judged over the instances the caller may
+        // see: naming an invisible instance would leak restricted
+        // material's existence. When only invisible instances
+        // exist, the refusal is lane_forbidden (the memory_get
+        // rule for direct id access).
+        let instances: Vec<&crate::claims::Claim> = all_instances
+            .iter()
+            .filter(|c| clearance.can_see(c.label.content_label))
+            .copied()
+            .collect();
+        if instances.is_empty() {
+            if !all_instances.is_empty() {
+                return Err(String::from(McpRefusal::LaneForbidden(format!(
+                    "claim {} is nsfw-labeled; caller clearance is general-only",
+                    claim_id
+                ))));
+            }
+            return Err(String::from(McpRefusal::ClaimNotFound(format!(
+                "no claim with id {claim_id}"
+            ))));
+        }
+        if instances.len() > 1 {
+            let named: Vec<String> = instances
+                .iter()
+                .map(|c| format!("{}:{}:{}", c.repo, c.origin_file, c.line))
+                .collect();
+            return Err(String::from(McpRefusal::ClaimAmbiguous(format!(
+                "claim id {claim_id} matches {} claims ({}); pass repo to narrow it to one",
+                instances.len(),
+                named.join(", ")
+            ))));
+        }
+        let claim = instances[0];
+        // Chain walks resolve ids through the unique-instance
+        // lookup; an ambiguous, dangling, or invisible hop ends
+        // the walk without being named (per-hop lane law, as in
+        // lessons_lineage).
+        let resolve = |id: &str| -> Option<&crate::claims::Claim> {
+            let mut found: Option<&crate::claims::Claim> = None;
+            for c in &self.index.claims {
+                if c.id == id {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(c);
+                }
+            }
+            found.filter(|c| clearance.can_see(c.label.content_label))
+        };
+        let mut ancestors = Vec::new();
+        let mut cur = claim;
+        let mut guard = 0usize;
+        while let Some(target) = &cur.supersedes {
+            guard += 1;
+            if guard > self.index.claims.len() {
+                break;
+            }
+            match resolve(target) {
+                Some(next) => {
+                    ancestors.push(claim_json(next));
+                    cur = next;
+                }
+                None => break,
+            }
+        }
+        let mut descendants = Vec::new();
+        let mut frontier: Vec<&crate::claims::Claim> = vec![claim];
+        let mut seen: Vec<String> = vec![claim.id.clone()];
+        while let Some(node) = frontier.pop() {
+            for child_id in &node.superseded_by {
+                if seen.contains(child_id) {
+                    continue;
+                }
+                seen.push(child_id.clone());
+                if let Some(child) = resolve(child_id) {
+                    descendants.push(claim_json(child));
+                    frontier.push(child);
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "claim": claim_json(claim),
+            "ancestors": ancestors,
+            "descendants": descendants,
+        }))
     }
 
     fn tool_memory_propose(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -2961,7 +3216,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 21);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -2974,6 +3229,8 @@ mod tests {
         for expected in [
             "memory_search",
             "memory_get",
+            "memory_claims",
+            "memory_explain",
             "memory_propose",
             "memory_promote",
             "tracker_state",
@@ -3114,6 +3371,239 @@ mod tests {
         let resp = call(&mut srv, "memory_get", serde_json::json!({"id": id}));
         assert!(!is_error(&resp));
         assert!(result_text(&resp).contains("use sprockets everywhere"));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    // --- claims (B1) --------------------------------------------------------
+
+    fn claim_line(id: &str, supersedes: Option<&str>, extra: &str) -> String {
+        let sup = match supersedes {
+            Some(s) => format!("\"{s}\""),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"id\":\"{id}\",\"subject\":\"widget\",\"predicate\":\"test_suite\",\"value\":\"value of {id}\",\"kind\":\"fact\",\"source\":\".ai/memory/decisions.md\",\"recorded_at\":\"2026-10-06\",\"supersedes\":{sup},\"confidence\":1.0{extra}}}"
+        )
+    }
+
+    fn write_claims(repo: &Path, lines: &[String]) {
+        let mem = repo.join(".ai").join("memory");
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(mem.join("claims.jsonl"), lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn claims_query_current_truth_and_filters() {
+        let fx = fixture();
+        write_claims(
+            &fx.repo_a,
+            &[
+                claim_line("c-1", None, ""),
+                claim_line("c-2", Some("c-1"), ""),
+                claim_line("c-3", Some("c-2"), ""),
+            ],
+        );
+        let mut srv = server(&fx);
+        // Default: current truth only — the chain head.
+        let resp = call(&mut srv, "memory_claims", serde_json::json!({}));
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["total"], 1);
+        assert_eq!(sc["claims"][0]["id"], "c-3");
+        assert_eq!(sc["claims"][0]["supersedes"], "c-2");
+        // include_superseded serves the whole chain, annotated.
+        let resp = call(
+            &mut srv,
+            "memory_claims",
+            serde_json::json!({"include_superseded": true}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["total"], 3);
+        let c1 = sc["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "c-1")
+            .unwrap();
+        assert_eq!(c1["superseded_by"][0], "c-2");
+        // Subject filter that matches nothing.
+        let resp = call(
+            &mut srv,
+            "memory_claims",
+            serde_json::json!({"subject": "gadget"}),
+        );
+        assert_eq!(resp["result"]["structuredContent"]["total"], 0);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn claims_lane_visibility_and_explain_wall() {
+        let fx = fixture();
+        // repo_b is restricted-lane: unlabelled claims default nsfw.
+        write_claims(&fx.repo_b, &[claim_line("b-1", None, "")]);
+        let mut srv = server(&fx);
+        let resp = call(&mut srv, "memory_claims", serde_json::json!({}));
+        assert_eq!(resp["result"]["structuredContent"]["total"], 0);
+        let resp = call(
+            &mut srv,
+            "memory_claims",
+            serde_json::json!({"clearance": "restricted"}),
+        );
+        assert_eq!(resp["result"]["structuredContent"]["total"], 1);
+        // Explain on the nsfw claim: refused for a general caller,
+        // served for a cleared one.
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "b-1"}),
+        );
+        assert!(is_error(&resp));
+        assert!(
+            result_text(&resp).contains("lane_forbidden"),
+            "{}",
+            result_text(&resp)
+        );
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "b-1", "clearance": "restricted"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn explain_walks_the_full_chain() {
+        let fx = fixture();
+        write_claims(
+            &fx.repo_a,
+            &[
+                claim_line("c-1", None, ""),
+                claim_line("c-2", Some("c-1"), ""),
+                claim_line("c-3", Some("c-2"), ""),
+            ],
+        );
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "c-3"}),
+        );
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        let ancestors: Vec<&str> = sc["ancestors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ancestors, vec!["c-2", "c-1"]);
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "c-1"}),
+        );
+        let sc = &resp["result"]["structuredContent"];
+        let descendants: Vec<&str> = sc["descendants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(descendants, vec!["c-2", "c-3"]);
+        // Missing id: named not-found refusal.
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "nope"}),
+        );
+        assert!(is_error(&resp));
+        assert!(
+            result_text(&resp).contains("claim_not_found"),
+            "{}",
+            result_text(&resp)
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn explain_ambiguous_id_refused_by_name() {
+        let fx = fixture();
+        // Two lines, one id, different facts — the
+        // extraction-corpus collision shape.
+        write_claims(
+            &fx.repo_a,
+            &[claim_line("dup", None, ""), claim_line("dup", None, "")],
+        );
+        let mut srv = server(&fx);
+        let resp = call(
+            &mut srv,
+            "memory_explain",
+            serde_json::json!({"claim_id": "dup"}),
+        );
+        assert!(is_error(&resp));
+        let text = result_text(&resp);
+        assert!(text.contains("claim_id_ambiguous"), "{text}");
+        assert!(text.contains("repo_a"), "{text}");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn claims_ingest_refusal_is_recorded_not_silent() {
+        let fx = fixture();
+        // repo_a is general-lane: a claim asserting nsfw without
+        // evidence is not honored by decide() — refused by name.
+        write_claims(
+            &fx.repo_a,
+            &[
+                claim_line("ok-1", None, ""),
+                claim_line("bad-1", None, ",\"content_label\":\"nsfw\""),
+            ],
+        );
+        let mut srv = server(&fx);
+        assert_eq!(srv.index.claim_refusals.len(), 1);
+        assert_eq!(
+            srv.index.claim_refusals[0].claim_id.as_deref(),
+            Some("bad-1")
+        );
+        let resp = call(&mut srv, "memory_claims", serde_json::json!({}));
+        assert_eq!(resp["result"]["structuredContent"]["total"], 1);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn claims_malformed_file_and_cycle_fail_the_build() {
+        let fx = fixture();
+        write_claims(&fx.repo_a, &["{\"id\": 7}".to_string()]);
+        let cfg = ServerConfig {
+            board_path: None,
+            ideas_path: None,
+            leases_path: None,
+            policy_path: None,
+            outcomes_path: None,
+            edit_records_path: None,
+            roots: vec![fx.repo_a.clone()],
+            signet: None,
+        };
+        let err = match McpServer::new(cfg.clone()) {
+            Ok(_) => panic!("malformed claims file must fail the build"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("claims ingest failed"), "{err}");
+        // A supersession cycle is corrupt data: the build fails,
+        // naming the cycle.
+        write_claims(
+            &fx.repo_a,
+            &[
+                claim_line("x-1", Some("x-2"), ""),
+                claim_line("x-2", Some("x-1"), ""),
+            ],
+        );
+        let err = match McpServer::new(cfg) {
+            Ok(_) => panic!("supersession cycle must fail the build"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("supersession cycle"), "{err}");
         let _ = fs::remove_dir_all(&fx.base);
     }
 

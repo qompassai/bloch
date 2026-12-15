@@ -329,6 +329,19 @@ enum MemoryOp {
     },
     /// List all memory files with sizes
     List,
+    /// Query this repo's claims (claims.jsonl): current truth by
+    /// default, supersession annotated (memory-index × bloch B1)
+    Claims {
+        /// Subject filter (exact)
+        #[arg(long)]
+        subject: Option<String>,
+        /// Predicate filter (exact)
+        #[arg(long)]
+        predicate: Option<String>,
+        /// Include superseded claims (default: current truth only)
+        #[arg(long)]
+        all: bool,
+    },
     /// Read INDEX.md and current.md (session-start helper, bounded)
     Read,
     /// Write a timestamped inbox entry
@@ -464,6 +477,88 @@ fn main() {
             },
             MemoryOp::Read => {
                 print!("{}", memory_read(&root));
+            }
+            MemoryOp::Claims {
+                subject,
+                predicate,
+                all,
+            } => {
+                let repo = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "repo".to_string());
+                match bloch::claims::claims_file_for(&root) {
+                    None => println!("(no claims.jsonl under this repo's agent memory home)"),
+                    Some(path) => {
+                        let rel = path
+                            .strip_prefix(&root)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        let text = match std::fs::read_to_string(&path) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                eprintln!("bloch: cannot read {}: {}", path.display(), e);
+                                std::process::exit(1);
+                            }
+                        };
+                        let lane = bloch::roadmap::repo_lane(&root);
+                        match bloch::claims::parse_claims_file(&repo, &rel, &text, lane) {
+                            Ok((mut claims, refusals)) => {
+                                if let Err(e) = bloch::claims::resolve_supersession(&mut claims) {
+                                    eprintln!("bloch: claims ingest failed: {e}");
+                                    std::process::exit(1);
+                                }
+                                for r in &refusals {
+                                    eprintln!(
+                                        "bloch: claim refused at {}:{}: {}",
+                                        r.file, r.line, r.reason
+                                    );
+                                }
+                                let mut shown = 0usize;
+                                for c in &claims {
+                                    if let Some(s) = subject {
+                                        if &c.subject != s {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(p) = predicate {
+                                        if &c.predicate != p {
+                                            continue;
+                                        }
+                                    }
+                                    if !all && !c.superseded_by.is_empty() {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    println!(
+                                        "{} [{}] {}/{}: {}",
+                                        c.id, c.kind, c.subject, c.predicate, c.value
+                                    );
+                                    println!(
+                                        "  source: {} · recorded {} · label {} ({})",
+                                        c.source,
+                                        c.recorded_at.as_deref().unwrap_or("unknown"),
+                                        c.label.content_label.as_str(),
+                                        c.label.origin_lane.as_str()
+                                    );
+                                    if let Some(sup) = &c.supersedes {
+                                        println!("  supersedes {sup}");
+                                    }
+                                    if !c.superseded_by.is_empty() {
+                                        println!("  SUPERSEDED BY {}", c.superseded_by.join(", "));
+                                    }
+                                }
+                                if shown == 0 {
+                                    println!("(no claims match)");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("bloch: claims ingest failed: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
             }
             MemoryOp::Inbox {
                 topic,

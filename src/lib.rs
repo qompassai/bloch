@@ -69,6 +69,10 @@ pub type Result<T> = std::result::Result<T, BlochError>;
 /// model-facing fact records with verbatim-subject match.
 /// MCP Apps surface (SEP-1865): the rollup board App.
 pub mod app;
+/// Claims layer (memory-index × bloch build, B1): append-only
+/// structured facts (claims.jsonl) with supersession, ingested
+/// under bloch lane law.
+pub mod claims;
 pub mod editrecord;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
@@ -2902,6 +2906,10 @@ pub fn memory_inbox(root: &Path, agent: &str, topic: &str, content: &str) -> Res
 /// Typed refusal codes used by the MCP boundary and the promotion gates.
 #[derive(mcp_derive::Refusal)]
 pub(crate) enum McpRefusal {
+    #[refusal(code = "claim_id_ambiguous")]
+    ClaimAmbiguous(String),
+    #[refusal(code = "claim_not_found")]
+    ClaimNotFound(String),
     #[refusal(code = "entry_not_found")]
     EntryNotFound(String),
     #[refusal(code = "evidence_unresolved")]

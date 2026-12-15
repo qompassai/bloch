@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{atomic_write, memory_inbox, stamp_proposal_hash, BlochError, Result};
+use crate::{atomic_write, memory_inbox, run_git, stamp_proposal_hash, BlochError, Result};
 
 /// Maximum accepted size of `.ai/roadmap.md`, in bytes.
 pub const ROADMAP_MAX_BYTES: u64 = 1_048_576;
@@ -1516,12 +1516,35 @@ pub struct LabelStamp {
     pub evidence: String,
 }
 
+/// The lane named by the repo's own git origin remote: the owner
+/// segment of the `origin` URL (`NTRanch` in
+/// `git@github.com:NTRanch/ache.git`), read through [`Lane::parse`]
+/// so the legacy origin names map onto the generic lanes
+/// (`ntranch` -> restricted, `qompassai` -> general). An owner
+/// naming no known lane — or no remote at all — derives nothing.
+/// This is the repo's configured provenance, not a filesystem-path
+/// heuristic: the pre-0.3 path-component guess stays removed (a
+/// directory name is not a lane assignment; a remote the repo
+/// itself declares is evidence of origin).
+fn origin_remote_lane(root: &Path) -> Option<Lane> {
+    let url = run_git(root, &["remote", "get-url", "origin"]);
+    let parts: Vec<&str> = url.split(['/', ':']).filter(|t| !t.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Lane::parse(parts[parts.len() - 2])
+}
+
 /// The repo's lane: the repo's own configured lane is the source of
 /// truth — the `.ai/lane` stamp file when present, else the `lane=`
-/// stamp in the `.ai/roadmap.md` header — and `general` when no lane
-/// is configured. (Pre-0.3 this fell back to a path-component name
-/// heuristic; that was removed when the lane values went generic —
-/// a directory name is not a lane assignment.)
+/// stamp in the `.ai/roadmap.md` header, else the lane named by the
+/// repo's git origin remote (configured provenance: under lane law
+/// an NTRanch-origin repo is restricted-origin even before anyone
+/// stamps it, so an undeclared NTRanch repo must not mint
+/// general/sfw records by default) — and `general` when no lane is
+/// configured and no origin is declared. (Pre-0.3 this fell back to
+/// a path-component name heuristic; that was removed when the lane
+/// values went generic — a directory name is not a lane assignment.)
 pub fn repo_lane(root: &Path) -> Lane {
     let stamp = read_capped(&root.join(".ai").join("lane"), 4096);
     for line in stamp.lines() {
@@ -1534,6 +1557,9 @@ pub fn repo_lane(root: &Path) -> Lane {
         if let Some(lane) = Lane::parse(&rm.lane) {
             return lane;
         }
+    }
+    if let Some(lane) = origin_remote_lane(root) {
+        return lane;
     }
     Lane::General
 }
@@ -4456,6 +4482,53 @@ mod tests {
         let unconfigured = base.join("NTRanch").join("otherrepo");
         fs::create_dir_all(&unconfigured).unwrap();
         assert_eq!(repo_lane(&unconfigured), Lane::General);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repo_lane_derives_from_origin_remote() {
+        // Origin is provenance (Owner ruling 2026-12-14: ache is
+        // nsfw-of-record — an NTRanch-origin repo must not mint
+        // general/sfw records just because nobody stamped it).
+        // A repo whose own git origin names NTRanch derives
+        // restricted (and the nsfw default stamp) with no lane
+        // declaration anywhere; a qompassai origin derives general.
+        // A bare directory name still derives nothing (see the
+        // unconfigured case above) — only the remote the repo
+        // itself declares counts as origin evidence.
+        let base = tmp_root("origin-lane");
+        let mk = |name: &str, url: &str| -> PathBuf {
+            let root = base.join(name);
+            fs::create_dir_all(&root).unwrap();
+            run_git(&root, &["init", "-q"]);
+            run_git(&root, &["remote", "add", "origin", url]);
+            root
+        };
+        let ntr = mk("ache-like", "git@github.com:NTRanch/ache.git");
+        assert_eq!(repo_lane(&ntr), Lane::Restricted);
+        let stamp = repo_label_stamp(&ntr, None, "");
+        assert_eq!(stamp.origin_lane, Lane::Restricted);
+        assert_eq!(stamp.content_label, ContentLabel::Nsfw);
+
+        let qom = mk("bloch-like", "git@github.com:qompassai/bloch.git");
+        assert_eq!(repo_lane(&qom), Lane::General);
+        let stamp = repo_label_stamp(&qom, None, "");
+        assert_eq!(stamp.origin_lane, Lane::General);
+        assert_eq!(stamp.content_label, ContentLabel::Sfw);
+
+        // An explicit declaration still governs over origin: the
+        // stamp file is the repo's configured truth, the remote is
+        // only the fallback for the undeclared.
+        let declared = mk("declared", "git@github.com:NTRanch/ache.git");
+        fs::create_dir_all(declared.join(".ai")).unwrap();
+        fs::write(declared.join(".ai").join("lane"), "lane: general\n").unwrap();
+        assert_eq!(repo_lane(&declared), Lane::General);
+
+        // No remote at all: no derivation, the general default.
+        let bare = base.join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "-q"]);
+        assert_eq!(repo_lane(&bare), Lane::General);
         let _ = fs::remove_dir_all(&base);
     }
 

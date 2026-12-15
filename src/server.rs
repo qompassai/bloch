@@ -1311,7 +1311,7 @@ mod tools {
         annotations = read()
     )]
         SeatCensus,
-        /// Read. Overlap between two live registered seats: the files both touched relative to their bases (git diff against base). When SCIP indexes for both seats exist in the content-addressed index store, their presence is reported in the result's level; the file-level set is always the floor. A seat invisible to the caller's clearance is denied as seat_not_found.
+        /// Read. Overlap between two live registered seats: the files both touched relative to their bases (git diff against base) — always the floor — plus, when the content-addressed SCIP index store holds an entry for a generation of both seats (HEAD tree, else base tree), the symbols both seats touch in their touched files, each annotated defined/referenced per seat. When either seat cannot resolve, symbol_level reports unavailable with a per-seat reason; the downgrade is never silent. A seat invisible to the caller's clearance is denied as seat_not_found.
         #[tool(
         name = "seat_overlap",
         schema = obj(json!({

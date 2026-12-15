@@ -221,6 +221,17 @@ fn scratch_seat_census_divergence_and_overlap_gates() {
         .collect();
     assert!(shared.contains(&"shared.txt"), "shared: {shared:?}");
     assert_eq!(overlap["level"], "file", "no SCIP store in the test env");
+    // W1: the symbol level degrades explicitly, never silently — the
+    // scratch seats' remote (example.invalid/seat-repo) has no
+    // owner/repo pair, so both seats name their reason.
+    assert_eq!(overlap["symbol_level"], "unavailable");
+    assert_eq!(
+        overlap["symbol_unavailable_reason"],
+        "seat_a:no_repo_remote;seat_b:no_repo_remote"
+    );
+    assert_eq!(overlap["shared_symbols"].as_array().unwrap().len(), 0);
+    assert_eq!(overlap["generation_a"], serde_json::Value::Null);
+    assert_eq!(overlap["generation_b"], serde_json::Value::Null);
     let control = cli_json(&[
         "seat",
         "--store",

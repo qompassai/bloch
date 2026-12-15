@@ -102,6 +102,7 @@ fn fixture_config(repo_a: &Path, repo_b: &Path, outcomes: &Path) -> ServerConfig
         index_dir: None,
         board_path: None,
         edit_records_path: None,
+        seats_path: None,
         ideas_path: None,
         leases_path: None,
         outcomes_path: Some(outcomes.to_path_buf()),

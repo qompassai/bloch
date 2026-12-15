@@ -40,6 +40,7 @@ use crate::roadmap::{
     missing_birth_labels, now_epoch, parse_label_frontmatter, read_attempts, repo_lane,
     roadmap_status, ContentLabel, LabelStamp, Lane, LiveAttempt, TaskStatus,
 };
+use crate::seat::{SeatInput, SeatStore};
 use crate::{
     content_sha256, memory_inbox, memory_promote, run_git, stamp_proposal_hash,
     strip_proposal_hash_marker, verify_proposal_hash, BlochError, McpRefusal, Result,
@@ -183,6 +184,10 @@ pub struct ServerConfig {
     /// governed, model-facing fact records. Its origin lane is the
     /// lane of the first registered root (the server's home repo).
     pub edit_records_path: Option<PathBuf>,
+    /// Seat registry store (Phase C): one JSON document of governed
+    /// seat registrations. Census and overlap are clearance-gated by
+    /// each seat's birth content label.
+    pub seats_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
     /// Signet identity arm for `memory_promote` (bloch x signet
@@ -980,7 +985,7 @@ fn snippet(text: &str, tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Tool surface (22 tools, annotations from birth)
+// Tool surface (23 tools, annotations from birth)
 // ---------------------------------------------------------------------------
 
 mod tools {
@@ -1270,6 +1275,54 @@ mod tools {
         annotations = read()
     )]
         EditrecordMatch,
+        /// Write. Register a working seat (a git worktree or lane seat dir) in the seat registry, or update the existing registration for the same path. The path must exist. Git facts (repo remote, branch, head) are probed from the seat; the base defaults to the head at registration. The label is decided at write under bloch law from the seat repo's own lane plus the claim and its supporting material.
+        #[tool(
+        name = "seat_register",
+        schema = obj(json!({
+                "path": s("Seat directory (must exist)."),
+                "purpose": s("Free-text purpose of the seat."),
+                "tracker": s("Tracker entry: the lane/task identifier owning the seat."),
+                "base_commit": s("Base commit the seat diverged from (default: head at registration)."),
+                "content_label": e("Claimed label (decided with label_evidence).", vec!["sfw", "nsfw"]),
+                "label_evidence": s("Evidence for the claimed label.")
+            }), vec!["path", "purpose", "tracker"]),
+        annotations = write()
+    )]
+        SeatRegister,
+        /// Write. Close a registered seat: marks it closed and records the final head commit plus divergence against its base at close. An unregistered path is denied (seat_not_found), never a silent no-op.
+        #[tool(
+        name = "seat_close",
+        schema = obj(json!({
+                "path": s("Seat directory as registered.")
+            }), vec!["path"]),
+        annotations = write()
+    )]
+        SeatClose,
+        /// Read. Census of registered seats visible to the caller's clearance (nsfw-labelled seats, purposes included, are withheld from general callers under bloch law), each with live divergence: head, commits ahead/behind base, touched files, and uncommitted byte mass. With sweep set, seat-shaped directories under the sweep roots that are NOT registered are reported as unregistered (path + git facts only); they are never auto-registered.
+        #[tool(
+        name = "seat_census",
+        schema = obj(json!({
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
+                "include_closed": {"type": "boolean", "description": "Include closed seats (default live only)."},
+                "sweep": {"type": "boolean", "description": "Sweep the seat roots for unregistered seat-shaped directories."},
+                "sweep_roots": {"type": "array", "description": "Roots to sweep (default: ~/.work/seats and ~/.local/share/pax).", "items": {"type": "string"}}
+            }), vec![]),
+        annotations = read()
+    )]
+        SeatCensus,
+        /// Read. Overlap between two live registered seats: the files both touched relative to their bases (git diff against base). When SCIP indexes for both seats exist in the content-addressed index store, their presence is reported in the result's level; the file-level set is always the floor. A seat invisible to the caller's clearance is denied as seat_not_found.
+        #[tool(
+        name = "seat_overlap",
+        schema = obj(json!({
+                "a": s("First seat directory as registered."),
+                "b": s("Second seat directory as registered."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec!["a", "b"]),
+        annotations = read()
+    )]
+        SeatOverlap,
     }
 }
 
@@ -1450,6 +1503,10 @@ impl McpServer {
             "editrecord_remove" => self.tool_editrecord_remove(args),
             "editrecord_list" => self.tool_editrecord_list(args),
             "editrecord_match" => self.tool_editrecord_match(args),
+            "seat_register" => self.tool_seat_register(args),
+            "seat_close" => self.tool_seat_close(args),
+            "seat_census" => self.tool_seat_census(args),
+            "seat_overlap" => self.tool_seat_overlap(args),
             _ => Err(String::from(McpRefusal::UnknownTool(name.to_string()))),
         }
     }
@@ -2820,6 +2877,115 @@ impl McpServer {
         }))
     }
 
+    /// The seat store handle for this server. Unconfigured is a
+    /// named refusal, per face law.
+    fn seat_store(&self) -> std::result::Result<SeatStore, String> {
+        let path = self.config.seats_path.clone().ok_or_else(|| {
+            String::from(McpRefusal::SeatsNotConfigured(
+                "no seat store file configured".to_string(),
+            ))
+        })?;
+        Ok(SeatStore::open(&path))
+    }
+
+    fn tool_seat_register(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.seat_store()?;
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing or mistyped required argument '{key}'"
+            )))
+        };
+        let path = arg_str(args, "path").ok_or_else(|| missing("path"))?;
+        let purpose = arg_str(args, "purpose").ok_or_else(|| missing("purpose"))?;
+        let tracker = arg_str(args, "tracker").ok_or_else(|| missing("tracker"))?;
+        let claimed_label = match arg_str(args, "content_label") {
+            Some(raw) => Some(ContentLabel::parse(&raw).ok_or_else(|| {
+                String::from(McpRefusal::InvalidParams(format!(
+                    "unknown content_label '{raw}'"
+                )))
+            })?),
+            None => None,
+        };
+        let input = SeatInput {
+            path,
+            purpose,
+            tracker,
+            base_commit: arg_str(args, "base_commit"),
+            claimed_label,
+            label_evidence: arg_str(args, "label_evidence").unwrap_or_default(),
+        };
+        let record = store.register(&input, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidSeat(format!(
+                "serialise stored seat: {e}"
+            )))
+        })
+    }
+
+    fn tool_seat_close(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.seat_store()?;
+        let path = arg_str(args, "path").ok_or_else(|| {
+            String::from(McpRefusal::InvalidParams(
+                "missing required argument 'path'".to_string(),
+            ))
+        })?;
+        let record = store.close(&path, now_epoch())?;
+        serde_json::to_value(&record).map_err(|e| {
+            String::from(McpRefusal::InvalidSeat(format!(
+                "serialise closed seat: {e}"
+            )))
+        })
+    }
+
+    fn tool_seat_census(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.seat_store()?;
+        let clearance_all = self.clearance_for(args) == Clearance::All;
+        let include_closed = args
+            .get("include_closed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let sweep = args.get("sweep").and_then(|v| v.as_bool()).unwrap_or(false);
+        let sweep_roots: Vec<PathBuf> = match args.get("sweep_roots") {
+            Some(v) => v
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let roots = if !sweep_roots.is_empty() {
+            sweep_roots
+        } else if sweep {
+            match std::env::var_os("HOME") {
+                Some(home) => crate::seat::default_sweep_roots(&PathBuf::from(home)),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let census = store.census(clearance_all, include_closed, &roots)?;
+        serde_json::to_value(&census)
+            .map_err(|e| String::from(McpRefusal::InvalidSeat(format!("serialise census: {e}"))))
+    }
+
+    fn tool_seat_overlap(&mut self, args: &serde_json::Value) -> ToolResult {
+        let store = self.seat_store()?;
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing required argument '{key}'"
+            )))
+        };
+        let a = arg_str(args, "a").ok_or_else(|| missing("a"))?;
+        let b = arg_str(args, "b").ok_or_else(|| missing("b"))?;
+        let clearance_all = self.clearance_for(args) == Clearance::All;
+        let overlap = store.overlap(&a, &b, clearance_all)?;
+        serde_json::to_value(&overlap)
+            .map_err(|e| String::from(McpRefusal::InvalidSeat(format!("serialise overlap: {e}"))))
+    }
+
     fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
         let repo = self.repo_required(args)?.clone();
         let clearance = self.clearance_for(args);
@@ -3300,6 +3466,7 @@ mod tests {
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             edit_records_path: None,
+            seats_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         })
@@ -3353,7 +3520,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 26);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -3386,6 +3553,10 @@ mod tests {
             "editrecord_remove",
             "editrecord_list",
             "editrecord_match",
+            "seat_register",
+            "seat_close",
+            "seat_census",
+            "seat_overlap",
         ] {
             assert!(names.contains(&expected), "missing {}", expected);
         }
@@ -3721,6 +3892,7 @@ mod tests {
             policy_path: None,
             outcomes_path: None,
             edit_records_path: None,
+            seats_path: None,
             roots: vec![fx.repo_a.clone()],
             signet: None,
         };
@@ -3813,6 +3985,7 @@ mod tests {
             policy_path: None,
             outcomes_path: None,
             edit_records_path: None,
+            seats_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         };
@@ -4230,6 +4403,7 @@ mod tests {
             policy_path: Some(policy_path),
             outcomes_path: Some(base.join("outcomes.jsonl")),
             edit_records_path: None,
+            seats_path: None,
             roots,
             signet: None,
         })
@@ -4623,6 +4797,7 @@ mod tests {
             policy_path: Some(policy_path),
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             edit_records_path: None,
+            seats_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: Some(config),
         })
@@ -5085,6 +5260,7 @@ evidence: cap control fixture
             policy_path: None,
             outcomes_path: Some(base.join("outcomes.jsonl")),
             edit_records_path: None,
+            seats_path: None,
             roots: vec![repo],
             signet: None,
         })

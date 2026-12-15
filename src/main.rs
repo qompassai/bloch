@@ -124,6 +124,10 @@ enum Command {
         /// model-facing fact records (editrecord_* tools)
         #[arg(long)]
         edit_records: Option<PathBuf>,
+        /// Seat registry store file (Phase C): governed seat
+        /// registrations (seat_* tools)
+        #[arg(long)]
+        seats: Option<PathBuf>,
     },
     /// Edit-record store operations (NEW-1, storey 1): governed,
     /// model-facing fact records — the CLI face of the editrecord_*
@@ -138,6 +142,16 @@ enum Command {
         root: Option<PathBuf>,
         #[command(subcommand)]
         op: EditrecordOp,
+    },
+    /// Seat registry operations (Phase C): governed registrations of
+    /// estate working seats — the CLI face of the seat_* MCP tools,
+    /// over the same store file
+    Seat {
+        /// Store file (one JSON document; created on first write)
+        #[arg(long)]
+        store: PathBuf,
+        #[command(subcommand)]
+        op: SeatOp,
     },
 }
 
@@ -196,6 +210,68 @@ enum EditrecordOp {
     Match {
         /// Text to match (the recent context window)
         text: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum SeatOp {
+    /// Register a seat, or update the registration for the same path
+    /// (the path must exist; git facts are probed from the seat)
+    Register {
+        /// Seat directory
+        #[arg(long)]
+        path: PathBuf,
+        /// Free-text purpose of the seat
+        #[arg(long)]
+        purpose: String,
+        /// Tracker entry: the lane/task identifier owning the seat
+        #[arg(long)]
+        tracker: String,
+        /// Base commit the seat diverged from (default: head now)
+        #[arg(long)]
+        base: Option<String>,
+        /// Claimed content label: sfw|nsfw (needs --label-evidence)
+        #[arg(long)]
+        label: Option<String>,
+        /// Evidence for the claimed label
+        #[arg(long, default_value = "")]
+        label_evidence: String,
+    },
+    /// Close a registered seat (records final head + divergence)
+    Close {
+        /// Seat directory as registered
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Census of registered seats visible to the clearance, with
+    /// live divergence; --sweep-root roots are also scanned for
+    /// seat-shaped directories that are NOT registered
+    Census {
+        /// Caller clearance: general|all (default general)
+        #[arg(long, default_value = "general")]
+        clearance: String,
+        /// Include closed seats (default live only)
+        #[arg(long)]
+        include_closed: bool,
+        /// Sweep the default seat roots (~/.work/seats and
+        /// ~/.local/share/pax) for unregistered seats
+        #[arg(long)]
+        sweep: bool,
+        /// Root to sweep for unregistered seats (repeatable)
+        #[arg(long = "sweep-root")]
+        sweep_roots: Vec<PathBuf>,
+    },
+    /// Files both seats touched relative to their bases (JSON)
+    Overlap {
+        /// First seat directory as registered
+        #[arg(long)]
+        a: PathBuf,
+        /// Second seat directory as registered
+        #[arg(long)]
+        b: PathBuf,
+        /// Caller clearance: general|all (default general)
+        #[arg(long, default_value = "general")]
+        clearance: String,
     },
 }
 
@@ -400,6 +476,7 @@ fn memory_status_server(root: &std::path::Path) -> bloch::server::McpServer {
         policy_path: None,
         outcomes_path: None,
         edit_records_path: None,
+        seats_path: None,
         roots: vec![root.to_path_buf()],
         signet: None,
     };
@@ -977,6 +1054,111 @@ fn main() {
         return;
     }
 
+    if let Some(Command::Seat { store, op }) = &args.command {
+        use bloch::seat::{SeatInput, SeatStore};
+        let store = SeatStore::open(store);
+        let parse_label = |label: &Option<String>| -> Option<ContentLabel> {
+            match label {
+                None => None,
+                Some(s) => match ContentLabel::parse(s) {
+                    Some(l) => Some(l),
+                    None => {
+                        eprintln!("bloch: error: --label must be sfw or nsfw");
+                        std::process::exit(2);
+                    }
+                },
+            }
+        };
+        let clearance_all = |clearance: &String| -> bool {
+            match clearance.as_str() {
+                "general" => false,
+                "all" | "restricted" | "ntranch" => true,
+                other => {
+                    eprintln!("bloch: error: --clearance must be general or all, not '{other}'");
+                    std::process::exit(2);
+                }
+            }
+        };
+        let print_json = |value: serde_json::Value| {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+            );
+        };
+        let result: Result<serde_json::Value, String> = match op {
+            SeatOp::Register {
+                path,
+                purpose,
+                tracker,
+                base,
+                label,
+                label_evidence,
+            } => store
+                .register(
+                    &SeatInput {
+                        path: path.to_string_lossy().to_string(),
+                        purpose: purpose.clone(),
+                        tracker: tracker.clone(),
+                        base_commit: base.clone(),
+                        claimed_label: parse_label(label),
+                        label_evidence: label_evidence.clone(),
+                    },
+                    bloch::roadmap::now_epoch(),
+                )
+                .and_then(|r| serde_json::to_value(&r).map_err(|e| format!("serialise seat: {e}"))),
+            SeatOp::Close { path } => store
+                .close(&path.to_string_lossy(), bloch::roadmap::now_epoch())
+                .and_then(|r| serde_json::to_value(&r).map_err(|e| format!("serialise seat: {e}"))),
+            SeatOp::Census {
+                clearance,
+                include_closed,
+                sweep,
+                sweep_roots,
+            } => {
+                let roots: Vec<PathBuf> = if !sweep_roots.is_empty() {
+                    sweep_roots.clone()
+                } else if *sweep {
+                    match std::env::var_os("HOME") {
+                        Some(home) => bloch::seat::default_sweep_roots(&PathBuf::from(home)),
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                store
+                    .census(clearance_all(clearance), *include_closed, &roots)
+                    .and_then(|c| {
+                        serde_json::to_value(&c)
+                            .map(|v| {
+                                serde_json::json!({
+                                    "count": c.seats.len(),
+                                    "seats": v["seats"],
+                                    "unregistered": v["unregistered"]
+                                })
+                            })
+                            .map_err(|e| format!("serialise census: {e}"))
+                    })
+            }
+            SeatOp::Overlap { a, b, clearance } => store
+                .overlap(
+                    &a.to_string_lossy(),
+                    &b.to_string_lossy(),
+                    clearance_all(clearance),
+                )
+                .and_then(|o| {
+                    serde_json::to_value(&o).map_err(|e| format!("serialise overlap: {e}"))
+                }),
+        };
+        match result {
+            Ok(value) => print_json(value),
+            Err(e) => {
+                eprintln!("bloch: error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(Command::Serve {
         roots,
         policy,
@@ -985,6 +1167,7 @@ fn main() {
         board,
         outcomes,
         edit_records,
+        seats,
     }) = &args.command
     {
         let roots = if roots.is_empty() {
@@ -1011,6 +1194,7 @@ fn main() {
             policy_path: policy.clone(),
             outcomes_path: outcomes.clone(),
             edit_records_path: edit_records.clone(),
+            seats_path: seats.clone(),
             index_dir: bloch::index::default_store_dir(),
             roots,
             signet,

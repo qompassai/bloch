@@ -86,6 +86,9 @@ pub mod outcome;
 pub mod prompts;
 /// Roadmap system (v0.2): init, templates, gated task lifecycle, lessons.
 pub mod roadmap;
+/// Seat registry (Phase C): governed records of estate working seats,
+/// with clearance-gated census and overlap over one JSON store.
+pub mod seat;
 /// MCP server (v0.3, SPEC §8): fleet memory/roadmap/lessons over stdio.
 pub mod server;
 pub mod signet;
@@ -2927,6 +2930,8 @@ pub(crate) enum McpRefusal {
     InvalidEditRecord(String),
     #[refusal(code = "invalid_outcome")]
     InvalidOutcome(String),
+    #[refusal(code = "invalid_seat")]
+    InvalidSeat(String),
     #[refusal(code = "invalid_params")]
     InvalidParams(String),
     #[refusal(code = "lane_forbidden")]
@@ -2973,6 +2978,10 @@ pub(crate) enum McpRefusal {
     RepoNotFound(String),
     #[refusal(code = "roadmap_not_found")]
     RoadmapNotFound(String),
+    #[refusal(code = "seat_not_found")]
+    SeatNotFound(String),
+    #[refusal(code = "seats_not_configured")]
+    SeatsNotConfigured(String),
     #[refusal(code = "signet_not_configured")]
     SignetNotConfigured(String),
     #[refusal(code = "signetd_unreachable")]
@@ -2989,6 +2998,8 @@ pub(crate) enum McpRefusal {
     WriteFailed(String),
     #[refusal(code = "corrupt_editrecord_store")]
     CorruptEditRecordStore(String),
+    #[refusal(code = "corrupt_seat_store")]
+    CorruptSeatStore(String),
     #[refusal(code = "corrupt_outcome_store")]
     CorruptOutcomeStore(String),
     #[refusal(code = "missing_result")]

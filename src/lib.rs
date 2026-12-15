@@ -78,6 +78,10 @@ pub mod editrecord;
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
 pub mod index;
+/// Lane-close ingest (memory-index x bloch build, B4): a lane's
+/// close-out bundle as labelled claims + indexed entries in a
+/// designated lane-records repo (Bloch-first evidence rule).
+pub mod lane_ingest;
 /// Outcome-record intake (BL-1): the fleet outcome schema + write gate.
 pub mod outcome;
 /// Prompts primitive pilot (conventions audit §4): the three

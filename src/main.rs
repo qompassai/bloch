@@ -153,6 +153,18 @@ enum Command {
         #[command(subcommand)]
         op: SeatOp,
     },
+    /// Lane-close ingest (memory-index x bloch build, B4): ingest
+    /// a lane's close-out bundle (logs + record smalls + binary
+    /// pointers) into a designated lane-records repo as labelled
+    /// claims + indexed entries, append-only and idempotent
+    LaneIngest {
+        /// Designated lane-records repo (created when missing)
+        #[arg(long)]
+        lane_records: PathBuf,
+        /// Bundle manifest (JSON: lane + items)
+        #[arg(long)]
+        manifest: PathBuf,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -1151,6 +1163,27 @@ fn main() {
         };
         match result {
             Ok(value) => print_json(value),
+            Err(e) => {
+                eprintln!("bloch: error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(Command::LaneIngest {
+        lane_records,
+        manifest,
+    }) = &args.command
+    {
+        match bloch::lane_ingest::ingest_bundle(lane_records, manifest, bloch::roadmap::now_epoch())
+        {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
             Err(e) => {
                 eprintln!("bloch: error: {}", e);
                 std::process::exit(1);

@@ -136,8 +136,10 @@ enum Command {
         config: Option<PathBuf>,
         /// Fact store file (SQLite backend build, 2026-12-15):
         /// the append-only fact log behind artefact_resolve /
-        /// fact_query / work_dedup. Bloch is the store's only
-        /// writer; unset = the fact tools refuse by name.
+        /// fact_query / work_dedup. Resolution: this flag, else
+        /// $BLOCH_FACTS_DB, else the serve config's `facts` key,
+        /// else bloch's XDG data-home default. Bloch is the
+        /// store's only writer.
         #[arg(long)]
         facts: Option<PathBuf>,
     },
@@ -185,8 +187,9 @@ enum Command {
     /// over the same store file. Bloch is the store's only
     /// writer; every other agent goes through bloch's tools.
     Facts {
-        /// Store file (SQLite; created on first open). Defaults
-        /// to bloch's XDG data home: bloch.sqlite
+        /// Store file (SQLite; created on first open). Resolution:
+        /// this flag, else $BLOCH_FACTS_DB, else bloch's XDG
+        /// data home default: bloch.sqlite
         #[arg(long)]
         db: Option<PathBuf>,
         #[command(subcommand)]
@@ -361,20 +364,45 @@ enum FactOp {
 
 /// The default fact-store path: bloch's XDG data home
 /// ($XDG_DATA_HOME/bloch/bloch.sqlite, else
-/// ~/.local/share/bloch/bloch.sqlite).
+/// ~/.local/share/bloch/bloch.sqlite). This delegates to the
+/// library's one implementation, so the binary invents no
+/// second default.
 fn default_facts_db() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("bloch").join("bloch.sqlite");
-        }
-    }
-    let home = std::env::var_os("HOME")
+    bloch::facts::default_db_path()
+        .unwrap_or_else(|| PathBuf::from("./.local/share/bloch/bloch.sqlite"))
+}
+
+/// The $BLOCH_FACTS_DB override, when set and non-empty.
+fn facts_db_from_env() -> Option<PathBuf> {
+    std::env::var_os("BLOCH_FACTS_DB")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local")
-        .join("share")
-        .join("bloch")
-        .join("bloch.sqlite")
+}
+
+/// The one fact-store resolution rule, shared by the `facts`
+/// CLI and `serve`: an explicit path wins, then
+/// $BLOCH_FACTS_DB, then the serve config file's `facts` key
+/// (the CLI passes no file candidate), then the XDG data-home
+/// default.
+fn resolve_facts_db_with(
+    explicit: Option<&std::path::Path>,
+    env: Option<PathBuf>,
+    file: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(path) = env {
+        return path;
+    }
+    if let Some(path) = file {
+        return path.to_path_buf();
+    }
+    default_facts_db()
+}
+
+fn resolve_facts_db(explicit: Option<&std::path::Path>, file: Option<&std::path::Path>) -> PathBuf {
+    resolve_facts_db_with(explicit, facts_db_from_env(), file)
 }
 
 /// Run one `facts` operation. Ingests run inside ONE
@@ -900,6 +928,7 @@ struct ServeFileConfig {
     outcomes: Option<PathBuf>,
     edit_records: Option<PathBuf>,
     seats: Option<PathBuf>,
+    facts: Option<PathBuf>,
 }
 
 /// Where the serve config file lives: an explicit `--config`
@@ -1626,7 +1655,7 @@ fn main() {
     }
 
     if let Some(Command::Facts { db, op }) = &args.command {
-        let db = db.clone().unwrap_or_else(default_facts_db);
+        let db = resolve_facts_db(db.as_deref(), None);
         match run_facts(&db, op) {
             Ok(value) => {
                 println!(
@@ -1659,7 +1688,9 @@ fn main() {
         // defaults come from $XDG_CONFIG_HOME/bloch/bloch.toml
         // (else ~/.config/bloch/bloch.toml) when the CLI does not
         // name them. Precedence: CLI flag > config file >
-        // compiled-in default. Signet stays environment-only by
+        // compiled-in default; the fact store additionally
+        // honours $BLOCH_FACTS_DB between its flag and the file.
+        // Signet stays environment-only by
         // design; its tap code is secret-class and never enters
         // the config file.
         let file = match load_serve_file_config(config.as_deref()) {
@@ -1683,6 +1714,7 @@ fn main() {
         let outcomes = outcomes.clone().or_else(|| file.outcomes.clone());
         let edit_records = edit_records.clone().or_else(|| file.edit_records.clone());
         let seats = seats.clone().or_else(|| file.seats.clone());
+        let facts = resolve_facts_db(facts.as_deref(), file.facts.as_deref());
         // Signet identity arm (bloch x signet integration,
         // 2026-12-02): configured by environment only
         // (BLOCH_SIGNET_CA_PUBLIC_HEX / BLOCH_SIGNETD_SOCKET /
@@ -1703,7 +1735,7 @@ fn main() {
             outcomes_path: outcomes.clone(),
             edit_records_path: edit_records.clone(),
             seats_path: seats.clone(),
-            facts_path: facts.clone(),
+            facts_path: Some(facts),
             index_dir: bloch::index::default_store_dir(),
             roots,
             signet,
@@ -2146,13 +2178,37 @@ mod xdg_config_tests {
     #[test]
     fn serve_file_config_parses_and_refuses_unknown_keys() {
         let cfg: ServeFileConfig = toml::from_str(
-            "roots = [\"/a\", \"/b\"]\nboard = \"/x/TRACKER.md\"\nseats = \"/x/seats.json\"\n",
+            "roots = [\"/a\", \"/b\"]\nboard = \"/x/TRACKER.md\"\nseats = \"/x/seats.json\"\nfacts = \"/x/facts.sqlite\"\n",
         )
         .expect("parse");
         assert_eq!(cfg.roots.len(), 2);
-        assert_eq!(cfg.board.as_deref(), Some(std::path::Path::new("/x/TRACKER.md")));
+        assert_eq!(
+            cfg.board.as_deref(),
+            Some(std::path::Path::new("/x/TRACKER.md"))
+        );
+        assert_eq!(
+            cfg.facts.as_deref(),
+            Some(std::path::Path::new("/x/facts.sqlite"))
+        );
         assert!(toml::from_str::<ServeFileConfig>("bogus = 1\n").is_err());
         // The signet tap code has no file key by design.
         assert!(toml::from_str::<ServeFileConfig>("signet_owner_tap_code = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn fact_store_resolution_is_flag_env_file_default() {
+        let flag = std::path::Path::new("/flag.sqlite");
+        let env = PathBuf::from("/env.sqlite");
+        let file = std::path::Path::new("/file.sqlite");
+        assert_eq!(
+            resolve_facts_db_with(Some(flag), Some(env.clone()), Some(file)),
+            flag
+        );
+        assert_eq!(
+            resolve_facts_db_with(None, Some(env), Some(file)),
+            PathBuf::from("/env.sqlite")
+        );
+        assert_eq!(resolve_facts_db_with(None, None, Some(file)), file);
+        assert_eq!(resolve_facts_db_with(None, None, None), default_facts_db());
     }
 }

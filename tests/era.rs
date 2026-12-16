@@ -56,8 +56,18 @@ struct RawServer {
 }
 
 impl RawServer {
+    fn from_child(mut child: Child) -> RawServer {
+        let stdin = child.stdin.take().expect("server stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("server stdout"));
+        RawServer {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
     fn spawn(root: &std::path::Path) -> RawServer {
-        let mut child = Command::new(bloch_bin())
+        let child = Command::new(bloch_bin())
             .arg("serve")
             .arg("--root")
             .arg(root)
@@ -66,13 +76,21 @@ impl RawServer {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn bloch server");
-        let stdin = child.stdin.take().expect("server stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("server stdout"));
-        RawServer {
-            child,
-            stdin,
-            stdout,
-        }
+        RawServer::from_child(child)
+    }
+
+    fn spawn_config(config: &std::path::Path) -> RawServer {
+        let child = Command::new(bloch_bin())
+            .arg("serve")
+            .arg("--config")
+            .arg(config)
+            .env_remove("BLOCH_FACTS_DB")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bloch server");
+        RawServer::from_child(child)
     }
 
     /// Send raw lines; read exactly `expect` frames. Returns them
@@ -335,6 +353,90 @@ fn notifications_are_dropped_unexecuted() {
         .filter_map(|e| e.ok())
         .collect();
     assert!(filed.is_empty(), "notification executed a write: {filed:?}");
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn serve_facts_come_from_the_xdg_config_file() {
+    use bloch::facts::{ArtefactInput, FactStore};
+
+    let base = temp_dir("facts-config");
+    let root = fixture_root(&base);
+    let db = base.join("facts.sqlite");
+    let store = FactStore::open(&db).expect("open fixture fact store");
+    store
+        .transact(|s| {
+            s.ingest_artefact(
+                &ArtefactInput {
+                    name: "Config Wired Widget".to_string(),
+                    aliases: Vec::new(),
+                    kind: "tool".to_string(),
+                    canonical_path: Some("/opt/config-wired/widget".to_string()),
+                    machine: "primo".to_string(),
+                    state: "present".to_string(),
+                    anchor: None,
+                    anchor_kind: None,
+                    provenance: "era config-file test".to_string(),
+                    content_label: None,
+                    attributes: Vec::new(),
+                },
+                100,
+            )
+        })
+        .expect("ingest fixture artefact");
+    drop(store);
+
+    let config = base.join("bloch.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "roots = [{}]\nfacts = {}\n",
+            serde_json::to_string(&root.to_string_lossy()).expect("quote root"),
+            serde_json::to_string(&db.to_string_lossy()).expect("quote db"),
+        ),
+    )
+    .expect("write serve config");
+
+    // No --facts flag: the store must come from the config file.
+    let mut srv = RawServer::spawn_config(&config);
+    let query = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fact_query","arguments":{{"schema":"tracking","entity":"artefact:config-wired-widget","limit":10}},{META}}}}}"#
+    );
+    let dedup = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"work_dedup","arguments":{{"subject":"Config Wired Widget"}},{META}}}}}"#
+    );
+    let frames = srv.exchange(&[discover(1), query, dedup], 3);
+
+    let query_frame = by_id(&frames, 2);
+    let result = &query_frame["result"];
+    assert_ne!(
+        result.get("isError").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "fact_query errored: {query_frame}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("fact_query text content");
+    let answer: serde_json::Value = serde_json::from_str(text).expect("fact_query answer is JSON");
+    assert!(
+        answer["count"].as_u64().unwrap_or(0) > 0,
+        "fact_query returned no facts: {answer}"
+    );
+
+    let dedup_frame = by_id(&frames, 3);
+    let result = &dedup_frame["result"];
+    assert_ne!(
+        result.get("isError").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "work_dedup errored: {dedup_frame}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("work_dedup text content");
+    let answer: serde_json::Value = serde_json::from_str(text).expect("work_dedup answer is JSON");
+    assert_eq!(answer["verdict"], "exists", "work_dedup answer: {answer}");
+
     srv.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }

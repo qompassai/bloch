@@ -192,8 +192,12 @@ pub struct ServerConfig {
     /// Fact store (SQLite backend build, 2026-12-15): one SQLite
     /// file holding the append-only fact log (tracking + memory
     /// schemas). Bloch is the store's only writer; the server
-    /// opens it per call. Unset = the fact tools refuse by name
-    /// (`facts_not_configured`).
+    /// opens it per call. The binary's serve path resolves this
+    /// from --facts, $BLOCH_FACTS_DB, the XDG config file's
+    /// `facts` key, or the shared XDG data-home default before
+    /// constructing the config. A directly constructed config
+    /// may still leave it unset; then the fact tools refuse by
+    /// name (`facts_not_configured`).
     pub facts_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
@@ -3038,11 +3042,13 @@ impl McpServer {
     /// discipline: bloch is the only process that writes the
     /// store — every other agent reads and writes THROUGH
     /// bloch's tools (stdio, per-call), never by opening the
-    /// file. Unconfigured (`--facts` unset) is a named refusal.
+    /// file. Unconfigured (no fact-store path resolved) is a
+    /// named refusal.
     fn fact_store(&self) -> std::result::Result<FactStore, String> {
         let path = self.config.facts_path.as_ref().ok_or_else(|| {
             String::from(McpRefusal::FactsNotConfigured(
-                "this server runs without --facts; the fact tools are unavailable".to_string(),
+                "this server has no fact store configured; the fact tools are unavailable"
+                    .to_string(),
             ))
         })?;
         FactStore::open(path).map_err(facts_err)

@@ -2,6 +2,11 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
+      "ai.qompass/bloch/generated-from": {
+        "date": "2026-12-16",
+        "generator": "gunsmith 0.8.0",
+        "sourceCommit": "8e99907"
+      },
       "ai.qompass/identity": {
         "about": "https://qompass.ai/about",
         "contact": "mailto:map@qompass.ai",
@@ -14,7 +19,7 @@
       }
     }
   },
-  "description": "Fleet memory MCP: cross-repo memory, trackers, idea register, lessons, roadmaps and the seat registry under lane law.",
+  "description": "Fleet memory MCP: cross-repo memory, trackers, idea register, lessons and roadmaps under lane law.",
   "name": "ai.qompass/bloch",
   "packages": [
     {

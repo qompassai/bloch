@@ -128,6 +128,12 @@ enum Command {
         /// registrations (seat_* tools)
         #[arg(long)]
         seats: Option<PathBuf>,
+        /// XDG config file to read serve defaults from (default:
+        /// $XDG_CONFIG_HOME/bloch/bloch.toml, else
+        /// ~/.config/bloch/bloch.toml). CLI flags override the
+        /// file; a missing file is not an error.
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Edit-record store operations (NEW-1, storey 1): governed,
     /// model-facing fact records — the CLI face of the editrecord_*
@@ -499,6 +505,54 @@ fn memory_status_server(root: &std::path::Path) -> bloch::server::McpServer {
             std::process::exit(1);
         }
     }
+}
+
+/// The `serve` XDG config file's recognised keys. Unknown keys
+/// are refused (a typo must not silently drop a setting).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServeFileConfig {
+    #[serde(default)]
+    roots: Vec<PathBuf>,
+    policy: Option<PathBuf>,
+    leases: Option<PathBuf>,
+    ideas: Option<PathBuf>,
+    board: Option<PathBuf>,
+    outcomes: Option<PathBuf>,
+    edit_records: Option<PathBuf>,
+    seats: Option<PathBuf>,
+}
+
+/// Where the serve config file lives: an explicit `--config`
+/// path wins, else `$XDG_CONFIG_HOME/bloch/bloch.toml`, else
+/// `~/.config/bloch/bloch.toml`.
+fn serve_config_path(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    let base = match std::env::var("XDG_CONFIG_HOME") {
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var("HOME").ok()?).join(".config"),
+    };
+    Some(base.join("bloch").join("bloch.toml"))
+}
+
+/// Load the serve config file when one exists. A missing file
+/// is not an error; a malformed file is.
+fn load_serve_file_config(
+    explicit: Option<&std::path::Path>,
+) -> Result<ServeFileConfig, String> {
+    let Some(path) = serve_config_path(explicit) else {
+        return Ok(ServeFileConfig::default());
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ServeFileConfig::default());
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    toml::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))
 }
 
 fn main() {
@@ -1201,13 +1255,37 @@ fn main() {
         outcomes,
         edit_records,
         seats,
+        config,
     }) = &args.command
     {
-        let roots = if roots.is_empty() {
-            vec![PathBuf::from(".")]
-        } else {
-            roots.clone()
+        // XDG config file (Owner ruling 2026-12-15): serve
+        // defaults come from $XDG_CONFIG_HOME/bloch/bloch.toml
+        // (else ~/.config/bloch/bloch.toml) when the CLI does not
+        // name them. Precedence: CLI flag > config file >
+        // compiled-in default. Signet stays environment-only by
+        // design; its tap code is secret-class and never enters
+        // the config file.
+        let file = match load_serve_file_config(config.as_deref()) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("bloch: error: {e}");
+                std::process::exit(1);
+            }
         };
+        let roots = if !roots.is_empty() {
+            roots.clone()
+        } else if !file.roots.is_empty() {
+            file.roots.clone()
+        } else {
+            vec![PathBuf::from(".")]
+        };
+        let policy = policy.clone().or_else(|| file.policy.clone());
+        let leases = leases.clone().or_else(|| file.leases.clone());
+        let ideas = ideas.clone().or_else(|| file.ideas.clone());
+        let board = board.clone().or_else(|| file.board.clone());
+        let outcomes = outcomes.clone().or_else(|| file.outcomes.clone());
+        let edit_records = edit_records.clone().or_else(|| file.edit_records.clone());
+        let seats = seats.clone().or_else(|| file.seats.clone());
         // Signet identity arm (bloch x signet integration,
         // 2026-12-02): configured by environment only
         // (BLOCH_SIGNET_CA_PUBLIC_HEX / BLOCH_SIGNETD_SOCKET /
@@ -1660,5 +1738,23 @@ mod manifest_tests {
             .as_str()
             .expect("agent card display name")
             .eq_ignore_ascii_case(env!("CARGO_CRATE_NAME")));
+    }
+}
+
+#[cfg(test)]
+mod xdg_config_tests {
+    use super::*;
+
+    #[test]
+    fn serve_file_config_parses_and_refuses_unknown_keys() {
+        let cfg: ServeFileConfig = toml::from_str(
+            "roots = [\"/a\", \"/b\"]\nboard = \"/x/TRACKER.md\"\nseats = \"/x/seats.json\"\n",
+        )
+        .expect("parse");
+        assert_eq!(cfg.roots.len(), 2);
+        assert_eq!(cfg.board.as_deref(), Some(std::path::Path::new("/x/TRACKER.md")));
+        assert!(toml::from_str::<ServeFileConfig>("bogus = 1\n").is_err());
+        // The signet tap code has no file key by design.
+        assert!(toml::from_str::<ServeFileConfig>("signet_owner_tap_code = \"x\"\n").is_err());
     }
 }

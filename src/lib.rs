@@ -74,6 +74,10 @@ pub mod app;
 /// under bloch lane law.
 pub mod claims;
 pub mod editrecord;
+/// Fact store (SQLite backend build, 2026-12-15): the append-only
+/// fact log — tracking + memory schemas, artefact resolution,
+/// dedup, longitudinal generation diffs — over one SQLite file.
+pub mod facts;
 /// Era guard (v0.4): the stdio front door of the MCP server —
 /// modern-era admission in front of the rmcp SDK.
 pub mod guard;
@@ -3004,6 +3008,12 @@ pub(crate) enum McpRefusal {
     CorruptEditRecordStore(String),
     #[refusal(code = "corrupt_seat_store")]
     CorruptSeatStore(String),
+    #[refusal(code = "corrupt_fact_store")]
+    CorruptFactStore(String),
+    #[refusal(code = "facts_not_configured")]
+    FactsNotConfigured(String),
+    #[refusal(code = "invalid_fact")]
+    InvalidFact(String),
     #[refusal(code = "corrupt_outcome_store")]
     CorruptOutcomeStore(String),
     #[refusal(code = "missing_result")]

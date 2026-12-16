@@ -231,7 +231,10 @@ fn tools_list_requires_modern_meta() {
             "seat_register",
             "seat_close",
             "seat_census",
-            "seat_overlap"
+            "seat_overlap",
+            "artefact_resolve",
+            "fact_query",
+            "work_dedup"
         ]
     );
     srv.shutdown();

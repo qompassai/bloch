@@ -52,6 +52,11 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "1"
 scip = "0.10.0"
 protobuf = "3.7.2"
+# Fact store (SQLite backend build, 2026-12-15): bundled SQLite —
+# the amalgamation build carries FTS5, and bundling keeps the
+# store free of any system-library or daemon dependency (bloch
+# stays a stdio MCP + CLI; the DB opens per process).
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 # Signet integration (bloch x signet, 2026-12-02): principal
 # certificates and attestations for the promote path (WHO), with

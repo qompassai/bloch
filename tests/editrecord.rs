@@ -25,7 +25,7 @@ fn tmp_dir(name: &str) -> PathBuf {
 fn tool_definitions_carry_the_five_editrecord_tools() {
     let defs = bloch::server::tool_definitions();
     let tools = defs.as_array().expect("tool definitions array");
-    assert_eq!(tools.len(), 26, "the bloch surface is 26 tools");
+    assert_eq!(tools.len(), 29, "the bloch surface is 29 tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -70,7 +70,7 @@ fn cli_round_trip_add_match_replace_remove() {
         "--answer",
         "Its PLE table is a separate GGUF file.",
         "--source",
-        "engram review 2026-12-08",
+        "engram review 2029-12-08",
     ]);
     assert!(ok, "add failed");
     let added: serde_json::Value = serde_json::from_str(&stdout).expect("add JSON");
@@ -100,7 +100,7 @@ fn cli_round_trip_add_match_replace_remove() {
         "--answer",
         "A corrected payload.",
         "--source",
-        "engram review 2026-12-08",
+        "engram review 2029-12-08",
     ]);
     assert!(ok, "replace failed");
 

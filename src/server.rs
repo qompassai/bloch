@@ -34,6 +34,7 @@ use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 
 use crate::editrecord::{EditRecordInput, EditRecordStore};
+use crate::facts::{FactFilter, FactStore};
 use crate::outcome::{append_outcome, read_outcomes, OutcomeRecord, OutcomeResult};
 use crate::roadmap::{
     attempt_history, decide_content_label, effective_label, label_frontmatter,
@@ -188,6 +189,12 @@ pub struct ServerConfig {
     /// seat registrations. Census and overlap are clearance-gated by
     /// each seat's birth content label.
     pub seats_path: Option<PathBuf>,
+    /// Fact store (SQLite backend build, 2026-12-15): one SQLite
+    /// file holding the append-only fact log (tracking + memory
+    /// schemas). Bloch is the store's only writer; the server
+    /// opens it per call. Unset = the fact tools refuse by name
+    /// (`facts_not_configured`).
+    pub facts_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
     /// Signet identity arm for `memory_promote` (bloch x signet
@@ -1323,6 +1330,44 @@ mod tools {
         annotations = read()
     )]
         SeatOverlap,
+        /// Read. One-query artefact resolution over the SQLite fact store: a NAME in (a lane id, tool, skill, repo, cell, corpus title, document), canonical path + state + provenance out. Status is resolved (the artefact stands as recorded), absent (a checked-and-not-found fact of record, distinct from never-indexed), ambiguous (the name names more than one artefact), or not_indexed (no entry; near-match candidates ride along). Label law applies: an nsfw-labelled artefact is indistinguishable from unindexed under general clearance.
+        #[tool(
+        name = "artefact_resolve",
+        schema = obj(json!({
+                "name": s("Artefact name (as an agent would ask for it)."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec!["name"]),
+        annotations = read()
+    )]
+        ArtefactResolve,
+        /// Read. Query the append-only fact log (SQLite store): tracking facts (seats, tasks, scip generations, repos) and memory facts (claims) in one shape — (entity, attribute, value, generation, provenance). Current state by default (supersessions resolved in the store); current_only=false returns history with superseded flags. Generation filters a repo's facts to one tree-hash generation — the longitudinal read.
+        #[tool(
+        name = "fact_query",
+        schema = obj(json!({
+                "schema": e("Fact schema filter.", vec!["tracking", "memory"]),
+                "entity": s("Entity filter (exact): seat:<path>, task:<id>, repo:<owner>/<repo>, artefact:<name-key>, or a claim subject."),
+                "attribute": s("Attribute filter (exact): a claim predicate, a seat/task field, 'defines', ..."),
+                "generation": s("Generation filter (exact): a SCIP tree-hash."),
+                "current_only": {"type": "boolean", "description": "Current facts only (default true); false returns the full log with superseded flags."},
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"]),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            }), vec![]),
+        annotations = read()
+    )]
+        FactQuery,
+        /// Read. The dedup verb over the fact store: given a proposed piece of work (a name, a title, a subject), one query answers has it been done, is it in flight, by whom, when, in what state, and where the canonical record is — over lane/agent tasks, artefacts, and memory claims. Verdict (over strong matches): done > in_flight > blocked > exists (a strong artefact hit) > possible_match (candidates only) > no_match. This is the mechanical stop on duplicated work: ask before commissioning.
+        #[tool(
+        name = "work_dedup",
+        schema = obj(json!({
+                "subject": s("The proposed work: a name, title, or subject key."),
+                "caller": s("Caller name."),
+                "clearance": e("Caller clearance (default general).", vec!["general", "restricted", "all", "ntranch"])
+            }), vec!["subject"]),
+        annotations = read()
+    )]
+        WorkDedup,
     }
 }
 
@@ -1507,6 +1552,9 @@ impl McpServer {
             "seat_close" => self.tool_seat_close(args),
             "seat_census" => self.tool_seat_census(args),
             "seat_overlap" => self.tool_seat_overlap(args),
+            "artefact_resolve" => self.tool_artefact_resolve(args),
+            "fact_query" => self.tool_fact_query(args),
+            "work_dedup" => self.tool_work_dedup(args),
             _ => Err(String::from(McpRefusal::UnknownTool(name.to_string()))),
         }
     }
@@ -2986,6 +3034,74 @@ impl McpServer {
             .map_err(|e| String::from(McpRefusal::InvalidSeat(format!("serialise overlap: {e}"))))
     }
 
+    /// The fact store, opened per call. Single-writer
+    /// discipline: bloch is the only process that writes the
+    /// store — every other agent reads and writes THROUGH
+    /// bloch's tools (stdio, per-call), never by opening the
+    /// file. Unconfigured (`--facts` unset) is a named refusal.
+    fn fact_store(&self) -> std::result::Result<FactStore, String> {
+        let path = self.config.facts_path.as_ref().ok_or_else(|| {
+            String::from(McpRefusal::FactsNotConfigured(
+                "this server runs without --facts; the fact tools are unavailable".to_string(),
+            ))
+        })?;
+        FactStore::open(path).map_err(facts_err)
+    }
+
+    fn tool_artefact_resolve(&mut self, args: &serde_json::Value) -> ToolResult {
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing required argument '{key}'"
+            )))
+        };
+        let name = arg_str(args, "name").ok_or_else(|| missing("name"))?;
+        let clearance_all = self.clearance_for(args) == Clearance::All;
+        let store = self.fact_store()?;
+        let answer = store.resolve(&name, clearance_all).map_err(facts_err)?;
+        serde_json::to_value(&answer)
+            .map_err(|e| facts_err(format!("serialise resolution: {e}")))
+    }
+
+    fn tool_fact_query(&mut self, args: &serde_json::Value) -> ToolResult {
+        let filter = FactFilter {
+            schema: arg_str(args, "schema"),
+            entity: arg_str(args, "entity"),
+            attribute: arg_str(args, "attribute"),
+            generation: arg_str(args, "generation"),
+        };
+        let current_only = args
+            .get("current_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let clearance_all = self.clearance_for(args) == Clearance::All;
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, crate::facts::QUERY_LIMIT_MAX))
+            .unwrap_or(100);
+        let store = self.fact_store()?;
+        let facts = store
+            .query_facts(&filter, current_only, clearance_all, limit)
+            .map_err(facts_err)?;
+        let facts_json = serde_json::to_value(&facts)
+            .map_err(|e| facts_err(format!("serialise facts: {e}")))?;
+        Ok(serde_json::json!({ "facts": facts_json, "count": facts.len() }))
+    }
+
+    fn tool_work_dedup(&mut self, args: &serde_json::Value) -> ToolResult {
+        let missing = |key: &str| {
+            String::from(McpRefusal::InvalidParams(format!(
+                "missing required argument '{key}'"
+            )))
+        };
+        let subject = arg_str(args, "subject").ok_or_else(|| missing("subject"))?;
+        let clearance_all = self.clearance_for(args) == Clearance::All;
+        let store = self.fact_store()?;
+        let answer = store.dedup(&subject, clearance_all).map_err(facts_err)?;
+        serde_json::to_value(&answer)
+            .map_err(|e| facts_err(format!("serialise dedup answer: {e}")))
+    }
+
     fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
         let repo = self.repo_required(args)?.clone();
         let clearance = self.clearance_for(args);
@@ -3326,6 +3442,19 @@ async fn serve_modern(handler: BlochHandler) -> std::io::Result<()> {
     guard_result.and(serve_result)
 }
 
+/// Map a fact-store error onto the wire refusal string: the
+/// store's `corrupt fact store:` / `invalid fact:` prefixes keep
+/// their distinct refusal codes across the MCP boundary.
+fn facts_err(e: String) -> String {
+    if let Some(rest) = e.strip_prefix("corrupt fact store: ") {
+        String::from(McpRefusal::CorruptFactStore(rest.to_string()))
+    } else if let Some(rest) = e.strip_prefix("invalid fact: ") {
+        String::from(McpRefusal::InvalidFact(rest.to_string()))
+    } else {
+        String::from(McpRefusal::InvalidFact(e))
+    }
+}
+
 /// Run the stdio MCP server until EOF on stdin.
 ///
 /// stdout is the protocol channel — diagnostics go to stderr only.
@@ -3467,6 +3596,7 @@ mod tests {
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         })
@@ -3520,7 +3650,7 @@ mod tests {
         // `crate::guard` tests and `tests/era.rs`.
         let tools = tool_definitions();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 29);
         for t in tools {
             assert!(
                 t["annotations"]["readOnlyHint"].is_boolean(),
@@ -3893,6 +4023,7 @@ mod tests {
             outcomes_path: None,
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots: vec![fx.repo_a.clone()],
             signet: None,
         };
@@ -3986,6 +4117,7 @@ mod tests {
             outcomes_path: None,
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: None,
         };
@@ -4404,6 +4536,7 @@ mod tests {
             outcomes_path: Some(base.join("outcomes.jsonl")),
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots,
             signet: None,
         })
@@ -4798,6 +4931,7 @@ mod tests {
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots: vec![fx.repo_a.clone(), fx.repo_b.clone()],
             signet: Some(config),
         })
@@ -5261,6 +5395,7 @@ evidence: cap control fixture
             outcomes_path: Some(base.join("outcomes.jsonl")),
             edit_records_path: None,
             seats_path: None,
+            facts_path: None,
             roots: vec![repo],
             signet: None,
         })

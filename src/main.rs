@@ -134,6 +134,12 @@ enum Command {
         /// file; a missing file is not an error.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Fact store file (SQLite backend build, 2026-12-15):
+        /// the append-only fact log behind artefact_resolve /
+        /// fact_query / work_dedup. Bloch is the store's only
+        /// writer; unset = the fact tools refuse by name.
+        #[arg(long)]
+        facts: Option<PathBuf>,
     },
     /// Edit-record store operations (NEW-1, storey 1): governed,
     /// model-facing fact records — the CLI face of the editrecord_*
@@ -171,6 +177,378 @@ enum Command {
         #[arg(long)]
         manifest: PathBuf,
     },
+    /// Fact store operations (SQLite backend build, 2026-12-15):
+    /// the append-only fact log — ingest (artefacts, seats,
+    /// claims, tasks, SCIP generations, family censuses) and the
+    /// read faces (resolve / dedup / query / diff / status) of
+    /// the artefact_resolve / fact_query / work_dedup MCP tools,
+    /// over the same store file. Bloch is the store's only
+    /// writer; every other agent goes through bloch's tools.
+    Facts {
+        /// Store file (SQLite; created on first open). Defaults
+        /// to bloch's XDG data home: bloch.sqlite
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[command(subcommand)]
+        op: FactOp,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum FactOp {
+    /// Ingest a JSON array of artefact registrations (the
+    /// curated manifest route: tracker rows, CLI tools of
+    /// record, records, seats-by-name, phlow workflows)
+    IngestArtefacts {
+        /// JSON file: an array of artefact inputs
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Ingest the seat registry store file (seats.json) whole
+    IngestSeats {
+        /// Seat store file (one JSON document)
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Ingest one claims.jsonl file as memory facts (+ the
+    /// lane-evidence pointers as tracking facts)
+    IngestClaims {
+        /// Repo the claims belong to
+        #[arg(long)]
+        repo: String,
+        /// The claims.jsonl file
+        #[arg(long)]
+        file: PathBuf,
+        /// Origin lane of the repo (general | restricted)
+        #[arg(long, default_value = "general")]
+        lane: String,
+    },
+    /// Index a lane-records repo's record files into full-text
+    /// search (the documents of record stay the files)
+    IngestRecords {
+        /// Lane-records repo root
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Ingest one SCIP index generation from the content-
+    /// addressed store (manifest + extracted definition facts;
+    /// the protobuf payload is never stored)
+    IngestScip {
+        /// Index store root (<owner>/<repo>/<tree-hash>/...)
+        #[arg(long)]
+        store: PathBuf,
+        /// Store owner segment
+        #[arg(long)]
+        owner: String,
+        /// Repo segment
+        #[arg(long)]
+        repo: String,
+        /// Generation (tree-hash) segment
+        #[arg(long)]
+        tree_hash: String,
+    },
+    /// Ingest a JSON array of task inputs (staged extracts:
+    /// scheduled work, tracked commitments, supplements)
+    IngestTasks {
+        /// JSON file: an array of task inputs
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Ingest the hatch lane-status registry (one JSON per lane)
+    IngestHatchTasks {
+        /// Registry directory
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Ingest a phlow lane-status store (one JSON per lane; a
+    /// missing directory is an empty read)
+    IngestPhlowTasks {
+        /// Store directory
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Census the skills family: hatch authoring extract joined
+    /// with the primo skills home
+    CensusSkills {
+        /// Staged hatch extract (JSON array)
+        #[arg(long)]
+        extract: PathBuf,
+        /// Primo skills home directory
+        #[arg(long)]
+        primo_home: PathBuf,
+    },
+    /// Census the fleet tools family: /opt members with gunsmith
+    /// specs, binary hashes, config presence, shadow binaries
+    CensusTools {
+        /// /opt root
+        #[arg(long)]
+        opt: PathBuf,
+        /// Claude client config (~/.claude.json)
+        #[arg(long)]
+        claude_config: PathBuf,
+        /// Codex client config (~/.codex/config.toml)
+        #[arg(long)]
+        codex_config: PathBuf,
+    },
+    /// Census the wannier catalogue of record as extension facts
+    CensusWannier {
+        /// Catalogue directory
+        #[arg(long)]
+        catalogue: PathBuf,
+    },
+    /// Census the boudoir catalogue of record as extension facts
+    CensusBoudoir {
+        /// catalogue.json file
+        #[arg(long)]
+        catalogue: PathBuf,
+    },
+    /// Resolve one artefact by name (one query)
+    Resolve {
+        /// Artefact name
+        name: String,
+        /// Restricted clearance (sees nsfw-labelled artefacts)
+        #[arg(long)]
+        all: bool,
+    },
+    /// The dedup verb: has this work been done / is it in flight
+    Dedup {
+        /// Proposed work: a name, title, or subject
+        subject: String,
+        /// Restricted clearance (sees nsfw-labelled facts)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Query the fact log
+    Query {
+        /// Schema filter (tracking | memory)
+        #[arg(long)]
+        schema: Option<String>,
+        /// Entity filter (exact)
+        #[arg(long)]
+        entity: Option<String>,
+        /// Attribute filter (exact)
+        #[arg(long)]
+        attribute: Option<String>,
+        /// Generation filter (exact)
+        #[arg(long)]
+        generation: Option<String>,
+        /// Return history too (default: current facts only)
+        #[arg(long)]
+        history: bool,
+        /// Restricted clearance
+        #[arg(long)]
+        all: bool,
+        /// Result cap (1..=200)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Longitudinal diff: generation vs generation over one
+    /// entity, as one set-difference query
+    Diff {
+        /// Entity (e.g. repo:<owner>/<repo>)
+        #[arg(long)]
+        entity: String,
+        /// From generation
+        #[arg(long)]
+        from: String,
+        /// To generation
+        #[arg(long)]
+        to: String,
+    },
+    /// Store status: fact counts by schema + index size
+    Status,
+}
+
+/// The default fact-store path: bloch's XDG data home
+/// ($XDG_DATA_HOME/bloch/bloch.sqlite, else
+/// ~/.local/share/bloch/bloch.sqlite).
+fn default_facts_db() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("bloch").join("bloch.sqlite");
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local")
+        .join("share")
+        .join("bloch")
+        .join("bloch.sqlite")
+}
+
+/// Run one `facts` operation. Ingests run inside ONE
+/// transaction (a refused ingest writes nothing); reads are
+/// single queries. All output is JSON on stdout.
+fn run_facts(db: &PathBuf, op: &FactOp) -> std::result::Result<serde_json::Value, String> {
+    use bloch::facts::*;
+    let store = FactStore::open(db)?;
+    let now = bloch::roadmap::now_epoch();
+    let counts_json = |c: &IngestCounts| {
+        serde_json::json!({
+            "inserted": c.inserted,
+            "duplicates": c.duplicates,
+            "links_added": c.links_added,
+        })
+    };
+    match op {
+        FactOp::IngestArtefacts { file } => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| format!("read {}: {e}", file.display()))?;
+            let inputs: Vec<ArtefactInput> = serde_json::from_str(&text)
+                .map_err(|e| format!("parse {}: {e}", file.display()))?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_artefacts(&inputs, now))?;
+            Ok(serde_json::json!({ "artefacts": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::IngestSeats { file } => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| format!("read {}: {e}", file.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("parse {}: {e}", file.display()))?;
+            let seats_value = value.get("seats").cloned().unwrap_or(value);
+            let seats: Vec<bloch::seat::SeatRecord> = serde_json::from_value(seats_value)
+                .map_err(|e| format!("parse seats in {}: {e}", file.display()))?;
+            let n = seats.len();
+            let source = format!("seat registry {}", file.display());
+            let counts = store.transact(|s| s.ingest_seats(&seats, &source, now))?;
+            Ok(serde_json::json!({ "seats": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::IngestClaims { repo, file, lane } => {
+            let lane = bloch::roadmap::Lane::parse(lane)
+                .ok_or_else(|| format!("unknown lane '{lane}' (general|restricted)"))?;
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| format!("read {}: {e}", file.display()))?;
+            let rel = file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "claims.jsonl".to_string());
+            let mut refusals = 0usize;
+            let counts = store.transact(|s| {
+                let (c, r) = s.ingest_claims_text(repo, &rel, &text, lane, now)?;
+                refusals = r;
+                Ok(c)
+            })?;
+            Ok(serde_json::json!({ "counts": counts_json(&counts), "claim_refusals": refusals }))
+        }
+        FactOp::IngestRecords { root } => {
+            let (indexed, skipped) = store.ingest_lane_record_files(root)?;
+            Ok(serde_json::json!({ "records_indexed": indexed, "records_skipped": skipped }))
+        }
+        FactOp::IngestScip {
+            store: store_root,
+            owner,
+            repo,
+            tree_hash,
+        } => {
+            let counts = store
+                .transact(|s| s.ingest_scip_generation(store_root, owner, repo, tree_hash, now))?;
+            Ok(serde_json::json!({ "generation": tree_hash, "counts": counts_json(&counts) }))
+        }
+        FactOp::IngestTasks { file } => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| format!("read {}: {e}", file.display()))?;
+            let inputs: Vec<TaskInput> = serde_json::from_str(&text)
+                .map_err(|e| format!("parse {}: {e}", file.display()))?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_tasks(&inputs, now))?;
+            Ok(serde_json::json!({ "tasks": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::IngestHatchTasks { dir } => {
+            let inputs = task_inputs_from_hatch_registry(dir)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_tasks(&inputs, now))?;
+            Ok(serde_json::json!({ "tasks": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::IngestPhlowTasks { dir } => {
+            let inputs = task_inputs_from_phlow_store(dir)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_tasks(&inputs, now))?;
+            Ok(serde_json::json!({ "tasks": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::CensusSkills {
+            extract,
+            primo_home,
+        } => {
+            let text = std::fs::read_to_string(extract)
+                .map_err(|e| format!("read {}: {e}", extract.display()))?;
+            let skills: Vec<SkillExtract> = serde_json::from_str(&text)
+                .map_err(|e| format!("parse {}: {e}", extract.display()))?;
+            let provenance = format!(
+                "skill census: hatch extract {} + primo home {}",
+                extract.display(),
+                primo_home.display()
+            );
+            let inputs = census_skills(&skills, primo_home, &provenance)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_artefacts(&inputs, now))?;
+            Ok(serde_json::json!({ "skills": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::CensusTools {
+            opt,
+            claude_config,
+            codex_config,
+        } => {
+            let provenance = format!(
+                "fleet tool census: {} specs + {} + {}",
+                opt.display(),
+                claude_config.display(),
+                codex_config.display()
+            );
+            let inputs = census_fleet_tools(opt, claude_config, codex_config, &provenance)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_artefacts(&inputs, now))?;
+            Ok(serde_json::json!({ "tools": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::CensusWannier { catalogue } => {
+            let provenance = format!("wannier catalogue of record {}", catalogue.display());
+            let inputs = census_wannier(catalogue, &provenance)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_artefacts(&inputs, now))?;
+            Ok(serde_json::json!({ "cells": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::CensusBoudoir { catalogue } => {
+            let provenance = format!("boudoir catalogue of record {}", catalogue.display());
+            let inputs = census_boudoir(catalogue, &provenance)?;
+            let n = inputs.len();
+            let counts = store.transact(|s| s.ingest_artefacts(&inputs, now))?;
+            Ok(serde_json::json!({ "entries": n, "counts": counts_json(&counts) }))
+        }
+        FactOp::Resolve { name, all } => {
+            let answer = store.resolve(name, *all)?;
+            serde_json::to_value(&answer).map_err(|e| format!("serialise: {e}"))
+        }
+        FactOp::Dedup { subject, all } => {
+            let answer = store.dedup(subject, *all)?;
+            serde_json::to_value(&answer).map_err(|e| format!("serialise: {e}"))
+        }
+        FactOp::Query {
+            schema,
+            entity,
+            attribute,
+            generation,
+            history,
+            all,
+            limit,
+        } => {
+            let filter = FactFilter {
+                schema: schema.clone(),
+                entity: entity.clone(),
+                attribute: attribute.clone(),
+                generation: generation.clone(),
+            };
+            let facts = store.query_facts(&filter, !history, *all, (*limit).clamp(1, 200))?;
+            Ok(serde_json::json!({ "count": facts.len(), "facts": serde_json::to_value(&facts).map_err(|e| format!("serialise: {e}"))? }))
+        }
+        FactOp::Diff { entity, from, to } => {
+            let diff = store.diff_generations(entity, from, to)?;
+            serde_json::to_value(&diff).map_err(|e| format!("serialise: {e}"))
+        }
+        FactOp::Status => {
+            let status = store.status()?;
+            serde_json::to_value(&status).map_err(|e| format!("serialise: {e}"))
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -495,6 +873,7 @@ fn memory_status_server(root: &std::path::Path) -> bloch::server::McpServer {
         outcomes_path: None,
         edit_records_path: None,
         seats_path: None,
+        facts_path: None,
         roots: vec![root.to_path_buf()],
         signet: None,
     };
@@ -1246,6 +1625,23 @@ fn main() {
         return;
     }
 
+    if let Some(Command::Facts { db, op }) = &args.command {
+        let db = db.clone().unwrap_or_else(default_facts_db);
+        match run_facts(&db, op) {
+            Ok(value) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            Err(e) => {
+                eprintln!("bloch: error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Some(Command::Serve {
         roots,
         policy,
@@ -1256,6 +1652,7 @@ fn main() {
         edit_records,
         seats,
         config,
+        facts,
     }) = &args.command
     {
         // XDG config file (Owner ruling 2026-12-15): serve
@@ -1306,6 +1703,7 @@ fn main() {
             outcomes_path: outcomes.clone(),
             edit_records_path: edit_records.clone(),
             seats_path: seats.clone(),
+            facts_path: facts.clone(),
             index_dir: bloch::index::default_store_dir(),
             roots,
             signet,

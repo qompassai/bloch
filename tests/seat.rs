@@ -97,7 +97,7 @@ fn register(store: &Path, seat: &Path, purpose: &str) -> serde_json::Value {
 fn tool_definitions_carry_the_four_seat_tools() {
     let defs = bloch::server::tool_definitions();
     let tools = defs.as_array().expect("tool definitions array");
-    assert_eq!(tools.len(), 26, "the bloch surface is 26 tools");
+    assert_eq!(tools.len(), 29, "the bloch surface is 29 tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))

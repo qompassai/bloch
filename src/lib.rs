@@ -100,6 +100,10 @@ pub mod seat;
 /// MCP server (v0.3, SPEC §8): fleet memory/roadmap/lessons over stdio.
 pub mod server;
 pub mod signet;
+/// Truth layer (agent-memory harvest, step 2): Markdown files in a
+/// git-backed tree as truth, SQLite demoted to a rebuildable index,
+/// supersede-not-delete versioning, claim-once mailbox, standing export.
+pub mod truth;
 
 pub use roadmap::*;
 

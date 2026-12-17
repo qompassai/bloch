@@ -195,6 +195,28 @@ enum Command {
         #[command(subcommand)]
         op: FactOp,
     },
+    /// Truth layer operations (agent-memory harvest, step 2):
+    /// Markdown files in a git-backed tree as truth, SQLite as a
+    /// rebuildable index — the CLI face of the truth library API.
+    /// Mutations checkpoint to the truth tree's git repo.
+    Truth {
+        /// Truth home (resolution: this flag, else
+        /// $BLOCH_TRUTH_HOME, else bloch's XDG data home
+        /// default: truth/)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[command(subcommand)]
+        op: TruthOp,
+    },
+    /// Claim-once mailbox operations (agent-memory harvest,
+    /// step 2), over the same truth home as `truth`
+    Mailbox {
+        /// Truth home (same resolution as `truth --home`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[command(subcommand)]
+        op: MailboxOp,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -403,6 +425,286 @@ fn resolve_facts_db_with(
 
 fn resolve_facts_db(explicit: Option<&std::path::Path>, file: Option<&std::path::Path>) -> PathBuf {
     resolve_facts_db_with(explicit, facts_db_from_env(), file)
+}
+
+#[derive(clap::Subcommand)]
+enum TruthOp {
+    /// Create an entry's first version (refuses an existing id)
+    Put {
+        /// Entry id (slug rules)
+        #[arg(long)]
+        id: String,
+        /// Origin string recorded in the frontmatter
+        #[arg(long)]
+        author: String,
+        /// Content label (sfw | nsfw)
+        #[arg(long)]
+        label: String,
+        /// Body text, stored byte-exact
+        #[arg(long)]
+        body: String,
+        /// Creation time, unix seconds (default: now)
+        #[arg(long)]
+        created_unix: Option<i64>,
+    },
+    /// Append a new version to an existing entry (the old version
+    /// stays retrievable byte-identical)
+    Supersede {
+        /// Entry id
+        #[arg(long)]
+        id: String,
+        /// Origin string recorded in the frontmatter
+        #[arg(long)]
+        author: String,
+        /// New body text, stored byte-exact
+        #[arg(long)]
+        body: String,
+        /// Creation time, unix seconds (default: now)
+        #[arg(long)]
+        created_unix: Option<i64>,
+    },
+    /// Read an entry: the current version, or one named version
+    Get {
+        /// Entry id
+        #[arg(long)]
+        id: String,
+        /// Version to read (default: current)
+        #[arg(long)]
+        version: Option<u32>,
+    },
+    /// Read an entry's full version chain, ascending
+    Chain {
+        /// Entry id
+        #[arg(long)]
+        id: String,
+    },
+    /// List the current head of every entry
+    List,
+    /// Delete the index and rebuild it from the files alone
+    Reindex,
+    /// Print the index's canonical content manifest (SHA-256)
+    Manifest,
+    /// Refresh MANIFEST.sha256 and commit the truth files
+    Checkpoint {
+        /// Commit message
+        #[arg(long, default_value = "bloch truth checkpoint")]
+        message: String,
+    },
+    /// Write a self-contained export (files + rebuilt index +
+    /// manifest + README) to a fresh directory
+    Export {
+        /// Destination directory (created; must be empty)
+        #[arg(long)]
+        dest: PathBuf,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum MailboxOp {
+    /// Post an item to the pending mailbox
+    Post {
+        /// Item id (slug rules)
+        #[arg(long)]
+        id: String,
+        /// Sender string recorded in the frontmatter
+        #[arg(long)]
+        from: String,
+        /// Addressee string recorded in the frontmatter
+        #[arg(long)]
+        to: String,
+        /// Body text, stored byte-exact
+        #[arg(long)]
+        body: String,
+        /// Creation time, unix seconds (default: now)
+        #[arg(long)]
+        created_unix: Option<i64>,
+    },
+    /// Claim one pending item (exactly one claimant wins)
+    Claim {
+        /// Item id
+        #[arg(long)]
+        id: String,
+        /// Claimant string stamped into the claimed file
+        #[arg(long)]
+        claimant: String,
+        /// Claim time, unix seconds (default: now)
+        #[arg(long)]
+        claimed_unix: Option<i64>,
+    },
+    /// List items (pending by default)
+    List {
+        /// List the claimed side instead
+        #[arg(long)]
+        claimed: bool,
+    },
+}
+
+fn resolve_truth_home(explicit: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(env) = std::env::var_os("BLOCH_TRUTH_HOME") {
+        if !env.is_empty() {
+            return Ok(PathBuf::from(env));
+        }
+    }
+    bloch::truth::TruthStore::default_home().ok_or_else(|| {
+        "no truth home resolvable (no --home, no $BLOCH_TRUTH_HOME, no $HOME)".to_string()
+    })
+}
+
+fn truth_head_json(head: &bloch::truth::EntryHead) -> serde_json::Value {
+    serde_json::json!({
+        "id": head.id,
+        "version": head.version,
+        "supersedes": head.supersedes,
+        "author": head.author,
+        "content_label": head.content_label.as_str(),
+        "created_unix": head.created_unix,
+        "content_sha256": head.content_sha256,
+    })
+}
+
+fn truth_entry_json(entry: &bloch::truth::Entry) -> serde_json::Value {
+    let mut value = truth_head_json(&entry.head);
+    value["body"] = serde_json::Value::String(entry.body.clone());
+    value
+}
+
+fn truth_item_json(item: &bloch::truth::MailItem) -> serde_json::Value {
+    serde_json::json!({
+        "id": item.id,
+        "from": item.from,
+        "to": item.to,
+        "created_unix": item.created_unix,
+        "content_sha256": item.content_sha256,
+        "body": item.body,
+        "claimed_by": item.claimed_by,
+        "claimed_unix": item.claimed_unix,
+    })
+}
+
+/// Run one `truth` operation. Mutations checkpoint after landing;
+/// a checkpoint failure is the command's error (the write itself
+/// is already durable in the files). All output is JSON on stdout.
+fn run_truth(
+    home: &std::path::Path,
+    op: &TruthOp,
+) -> std::result::Result<serde_json::Value, String> {
+    use bloch::truth::*;
+    let store = TruthStore::open(home)?;
+    let now = bloch::roadmap::now_epoch();
+    match op {
+        TruthOp::Put {
+            id,
+            author,
+            label,
+            body,
+            created_unix,
+        } => {
+            let content_label = bloch::ContentLabel::parse(label)
+                .ok_or_else(|| format!("unknown content label '{label}'"))?;
+            let head = store.put(&EntryInput {
+                id: id.clone(),
+                author: author.clone(),
+                content_label,
+                body: body.clone(),
+                created_unix: created_unix.unwrap_or(now),
+            })?;
+            store.checkpoint(&format!("truth put {id}"))?;
+            Ok(truth_head_json(&head))
+        }
+        TruthOp::Supersede {
+            id,
+            author,
+            body,
+            created_unix,
+        } => {
+            let head = store.supersede(id, author, body, created_unix.unwrap_or(now))?;
+            store.checkpoint(&format!("truth supersede {id} v{}", head.version))?;
+            Ok(truth_head_json(&head))
+        }
+        TruthOp::Get { id, version } => {
+            let entry = match version {
+                Some(v) => store.get_version(id, *v)?,
+                None => store.get(id)?,
+            };
+            Ok(truth_entry_json(&entry))
+        }
+        TruthOp::Chain { id } => {
+            let versions: Vec<serde_json::Value> =
+                store.chain(id)?.iter().map(truth_entry_json).collect();
+            Ok(serde_json::json!({ "versions": versions }))
+        }
+        TruthOp::List => {
+            let entries: Vec<serde_json::Value> =
+                store.list_entries()?.iter().map(truth_head_json).collect();
+            Ok(serde_json::json!({ "entries": entries }))
+        }
+        TruthOp::Reindex => {
+            let n = store.reindex()?;
+            Ok(serde_json::json!({ "indexed_versions": n }))
+        }
+        TruthOp::Manifest => Ok(serde_json::json!({ "index_manifest": store.index_manifest()? })),
+        TruthOp::Checkpoint { message } => {
+            store.checkpoint(message)?;
+            Ok(serde_json::json!({ "checkpoint": "ok" }))
+        }
+        TruthOp::Export { dest } => {
+            let receipt = store.export(dest)?;
+            Ok(serde_json::json!({
+                "files": receipt.files,
+                "manifest_sha256": receipt.manifest_sha256,
+            }))
+        }
+    }
+}
+
+/// Run one `mailbox` operation, over the same truth home as
+/// `truth`. Mutations checkpoint after landing.
+fn run_mailbox(
+    home: &std::path::Path,
+    op: &MailboxOp,
+) -> std::result::Result<serde_json::Value, String> {
+    use bloch::truth::*;
+    let store = TruthStore::open(home)?;
+    let now = bloch::roadmap::now_epoch();
+    match op {
+        MailboxOp::Post {
+            id,
+            from,
+            to,
+            body,
+            created_unix,
+        } => {
+            store.mail_post(&MailItemInput {
+                id: id.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                body: body.clone(),
+                created_unix: created_unix.unwrap_or(now),
+            })?;
+            store.checkpoint(&format!("mailbox post {id}"))?;
+            Ok(serde_json::json!({ "posted": id }))
+        }
+        MailboxOp::Claim {
+            id,
+            claimant,
+            claimed_unix,
+        } => {
+            let item = store.mail_claim(id, claimant, claimed_unix.unwrap_or(now))?;
+            store.checkpoint(&format!("mailbox claim {id}"))?;
+            Ok(truth_item_json(&item))
+        }
+        MailboxOp::List { claimed } => {
+            let items: Vec<serde_json::Value> = store
+                .mail_list(*claimed)?
+                .iter()
+                .map(truth_item_json)
+                .collect();
+            Ok(serde_json::json!({ "items": items }))
+        }
+    }
 }
 
 /// Run one `facts` operation. Ingests run inside ONE
@@ -1657,6 +1959,38 @@ fn main() {
     if let Some(Command::Facts { db, op }) = &args.command {
         let db = resolve_facts_db(db.as_deref(), None);
         match run_facts(&db, op) {
+            Ok(value) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            Err(e) => {
+                eprintln!("bloch: error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(Command::Truth { home, op }) = &args.command {
+        match resolve_truth_home(home.as_deref()).and_then(|h| run_truth(&h, op)) {
+            Ok(value) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            Err(e) => {
+                eprintln!("bloch: error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(Command::Mailbox { home, op }) = &args.command {
+        match resolve_truth_home(home.as_deref()).and_then(|h| run_mailbox(&h, op)) {
             Ok(value) => {
                 println!(
                     "{}",

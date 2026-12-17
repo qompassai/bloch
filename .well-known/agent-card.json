@@ -6,8 +6,8 @@
         "params": {
           "generatedFrom": {
             "date": "2026-12-16",
-            "generator": "gunsmith 0.8.0",
-            "sourceCommit": "8e99907"
+            "generator": "gunsmith 0.13.0",
+            "sourceCommit": "8f746ef"
           },
           "implementation": "rmcp",
           "interface": "mcp",

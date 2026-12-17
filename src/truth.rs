@@ -104,6 +104,9 @@ const MANIFEST_FILE: &str = "MANIFEST.sha256";
 const GITIGNORE_TEXT: &str =
     "index.sqlite\nindex.sqlite-journal\nindex.sqlite-wal\n*.tmp\n*.tmp-*\n";
 
+/// Parsed frontmatter: ordered key/value pairs.
+type FrontmatterPairs = Vec<(String, String)>;
+
 fn invalid(detail: &str) -> String {
     format!("invalid_truth: {detail}")
 }
@@ -276,7 +279,7 @@ fn render_mail(item: &MailItem) -> String {
 /// Split a stored file into its frontmatter pairs and body. The
 /// frontmatter is a bounded run of `key: value` lines between `---`
 /// fences; the body is everything after the closing fence, byte-exact.
-fn split_frontmatter(text: &str) -> Result<(Vec<(String, String)>, &str), String> {
+fn split_frontmatter(text: &str) -> Result<(FrontmatterPairs, &str), String> {
     let rest = text
         .strip_prefix("---\n")
         .ok_or_else(|| corrupt("file does not start with a frontmatter fence"))?;
@@ -749,7 +752,7 @@ fn copy_tree(src: &Path, dst: &Path, count: &mut usize) -> Result<(), String> {
         if ty.is_dir() {
             copy_tree(&item.path(), &target, count)?;
         } else if ty.is_file() {
-            fs::copy(&item.path(), &target)
+            fs::copy(item.path(), &target)
                 .map_err(|e| io_err(&format!("copy {}", item.path().display()), &e))?;
             *count += 1;
             if *count > EXPORT_FILES_MAX {

@@ -455,6 +455,13 @@ pub struct FleetIndex {
     pub outcomes: Vec<OutcomeRecord>,
     /// Registered repos.
     pub repos: Vec<FleetRepo>,
+    /// Configured roots skipped at build because the path does
+    /// not exist (skip-and-warn cure, 2026-12-17). Carried in
+    /// the index so the skip is surfaced (startup banner and
+    /// memory_status), never a silent drop — the same pattern
+    /// as `claim_refusals`. Holds the paths as configured: a
+    /// missing path has no canonical form to record.
+    pub skipped_roots: Vec<PathBuf>,
 }
 
 fn walk_md_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -688,9 +695,26 @@ impl FleetIndex {
         // (repo, task, signature, content label) of fail events, the
         // evidence for lesson→derived_from→signature edges.
         let mut attempt_fails: Vec<(String, String, String, ContentLabel)> = Vec::new();
+        // Configured roots skipped as missing (skip-and-warn,
+        // 2026-12-17), recorded as configured.
+        let mut skipped_roots: Vec<PathBuf> = Vec::new();
 
         for root_raw in &config.roots {
-            let root = guard_root(root_raw)?;
+            // Skip-and-warn (2026-12-17): a configured root whose
+            // path does not exist is skipped and carried in the
+            // index for surfacing, never a fatal startup error —
+            // one renamed or moved tree must not kill serve.
+            // Every other guard failure (an unreadable path, the
+            // private-memory refusal) stays fatal, unchanged:
+            // the skip matches the canonicalize NotFound only.
+            let root = match guard_root(root_raw) {
+                Ok(root) => root,
+                Err(BlochError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    skipped_roots.push(root_raw.clone());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let name = repo_name_of(&root);
             let lane = policy
                 .repo_lanes
@@ -960,6 +984,7 @@ impl FleetIndex {
             },
             outcomes,
             repos,
+            skipped_roots,
         })
     }
 
@@ -1919,6 +1944,12 @@ impl McpServer {
             "rebuilt_files": self.chunks.rebuilt_files,
             "repos": repos,
             "reused_files": self.chunks.reused_files,
+            "skipped_roots": self
+                .index
+                .skipped_roots
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect::<Vec<String>>(),
             "store_path": self
                 .chunks
                 .store_path
@@ -3507,6 +3538,12 @@ fn facts_err(e: String) -> String {
 /// command paths are untouched.
 pub fn serve_stdio(config: ServerConfig) -> Result<()> {
     let server = McpServer::new(config)?;
+    for skipped in &server.index.skipped_roots {
+        eprintln!(
+            "bloch: warning: configured root does not exist, skipped: {}",
+            skipped.display()
+        );
+    }
     eprintln!(
         "bloch: MCP server ready ({} repos, {} entries, {} lessons)",
         server.index.repos.len(),
@@ -4125,6 +4162,109 @@ mod tests {
             "fixture servers run in-memory: {sc}"
         );
         assert_eq!(sc["repos"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    /// The fixture server with caller-chosen roots (the
+    /// skip-and-warn tests below); `server` above keeps its
+    /// fixed two-root shape for the pre-existing tests.
+    fn server_with_roots(fx: &Fixture, roots: Vec<PathBuf>) -> McpServer {
+        let policy_path = fx.base.join("appa.toml");
+        fs::write(&policy_path, policy_text()).unwrap();
+        McpServer::new(ServerConfig {
+            index_dir: None,
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
+            seats_path: None,
+            facts_path: None,
+            roots,
+            signet: None,
+        })
+        .unwrap()
+    }
+
+    fn config_with_roots(fx: &Fixture, roots: Vec<PathBuf>) -> ServerConfig {
+        let policy_path = fx.base.join("appa.toml");
+        fs::write(&policy_path, policy_text()).unwrap();
+        ServerConfig {
+            index_dir: None,
+            board_path: None,
+            ideas_path: Some(fx.ideas.clone()),
+            leases_path: None,
+            policy_path: Some(policy_path),
+            outcomes_path: Some(fx.base.join("outcomes.jsonl")),
+            edit_records_path: None,
+            seats_path: None,
+            facts_path: None,
+            roots,
+            signet: None,
+        }
+    }
+
+    #[test]
+    fn missing_root_is_skipped_and_surfaced() {
+        let fx = fixture();
+        let missing = fx.base.join("no-such-repo");
+        let mut srv = server_with_roots(
+            &fx,
+            vec![fx.repo_a.clone(), missing.clone(), fx.repo_b.clone()],
+        );
+        assert_eq!(srv.index.repos.len(), 2);
+        assert_eq!(srv.index.skipped_roots, vec![missing.clone()]);
+        let resp = call(&mut srv, "memory_status", serde_json::json!({}));
+        assert!(!is_error(&resp), "{}", result_text(&resp));
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(
+            sc["skipped_roots"],
+            serde_json::json!([missing.to_string_lossy().to_string()])
+        );
+        assert_eq!(sc["repos"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn private_memory_root_stays_fatal_through_build() {
+        // Adversarial (skip-and-warn FC-2): the skip covers
+        // missing paths only; the §8 private-memory refusal is
+        // a different error class and must still fail the build.
+        let fx = fixture();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let cfg = config_with_roots(&fx, vec![home]);
+        let err = match McpServer::new(cfg) {
+            Ok(_) => panic!("private-memory root must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err}").contains("private memory"),
+            "refusal must name the private-memory law: {err}"
+        );
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_root_stays_fatal_through_build() {
+        // Adversarial (skip-and-warn FC-2): a root beneath a
+        // directory without search permission canonicalizes to
+        // PermissionDenied, not NotFound — the skip must not
+        // swallow it.
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture();
+        let locked = fx.base.join("locked");
+        let inner = locked.join("inner-repo");
+        fs::create_dir_all(&inner).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let cfg = config_with_roots(&fx, vec![inner]);
+        let result = McpServer::new(cfg);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            result.is_err(),
+            "unreadable root must stay fatal, not be skipped"
+        );
         let _ = fs::remove_dir_all(&fx.base);
     }
 

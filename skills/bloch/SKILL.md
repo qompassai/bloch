@@ -1,6 +1,8 @@
 ---
 name: bloch
 description: Generate ranked, budgeted codebase maps for AI agents using the bloch CLI — structure extraction, cross-file reference ranking, session handoff memory, and skill-aware boosting.
+metadata:
+  content_label: sfw
 ---
 
 # bloch

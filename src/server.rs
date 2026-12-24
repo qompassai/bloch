@@ -3205,8 +3205,7 @@ impl McpServer {
         let clearance_all = self.clearance_for(args) == Clearance::All;
         let store = self.fact_store()?;
         let answer = store.resolve(&name, clearance_all).map_err(facts_err)?;
-        serde_json::to_value(&answer)
-            .map_err(|e| facts_err(format!("serialise resolution: {e}")))
+        serde_json::to_value(&answer).map_err(|e| facts_err(format!("serialise resolution: {e}")))
     }
 
     fn tool_fact_query(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -3230,8 +3229,8 @@ impl McpServer {
         let facts = store
             .query_facts(&filter, current_only, clearance_all, limit)
             .map_err(facts_err)?;
-        let facts_json = serde_json::to_value(&facts)
-            .map_err(|e| facts_err(format!("serialise facts: {e}")))?;
+        let facts_json =
+            serde_json::to_value(&facts).map_err(|e| facts_err(format!("serialise facts: {e}")))?;
         Ok(serde_json::json!({ "facts": facts_json, "count": facts.len() }))
     }
 
@@ -3245,8 +3244,7 @@ impl McpServer {
         let clearance_all = self.clearance_for(args) == Clearance::All;
         let store = self.fact_store()?;
         let answer = store.dedup(&subject, clearance_all).map_err(facts_err)?;
-        serde_json::to_value(&answer)
-            .map_err(|e| facts_err(format!("serialise dedup answer: {e}")))
+        serde_json::to_value(&answer).map_err(|e| facts_err(format!("serialise dedup answer: {e}")))
     }
 
     fn tool_roadmap_state(&mut self, args: &serde_json::Value) -> ToolResult {
@@ -4033,7 +4031,10 @@ mod tests {
             }
         }
         let chars = desc_chars(&served);
-        assert!(chars <= 4_800, "core description chars {chars} over cap 4800");
+        assert!(
+            chars <= 4_800,
+            "core description chars {chars} over cap 4800"
+        );
         eprintln!("core payload: {bytes} bytes, {chars} description chars");
     }
 
@@ -5926,14 +5927,13 @@ evidence: cap control fixture
         let _ = fs::remove_dir_all(&fx.base);
     }
 
-
-    fn server_with_leases(fx: &Fixture, leases: &PathBuf) -> McpServer {
+    fn server_with_leases(fx: &Fixture, leases: &Path) -> McpServer {
         McpServer::new(ServerConfig {
             profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
-            leases_path: Some(leases.clone()),
+            leases_path: Some(leases.to_path_buf()),
             policy_path: None,
             outcomes_path: Some(fx.base.join("outcomes.jsonl")),
             edit_records_path: None,

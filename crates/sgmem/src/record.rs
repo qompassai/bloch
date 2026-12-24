@@ -118,8 +118,9 @@ fn phase_list_item(line: &str) -> Option<(u32, String)> {
         let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
         let digits_len = digits.len();
         (digits, &tail[digits_len..])
-    } else if after_bullet.starts_with('P') {
-        let digits: String = after_bullet[1..]
+    } else {
+        let stripped = after_bullet.strip_prefix('P')?;
+        let digits: String = stripped
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -127,9 +128,7 @@ fn phase_list_item(line: &str) -> Option<(u32, String)> {
             return None;
         }
         let digits_len = digits.len();
-        (digits, &after_bullet[1 + digits_len..])
-    } else {
-        return None;
+        (digits, &stripped[digits_len..])
     };
     let id: u32 = digits.parse().ok()?;
     let name = rest
@@ -161,15 +160,15 @@ fn parse_phases(lines: &[&str]) -> Vec<(u32, String)> {
         }
         if let Some((id, name)) = phase_list_item(line) {
             phases.push((id, name));
-        } else if line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
-            if let Some(last) = phases.last_mut() {
-                if last.1.chars().count() < PHASE_NAME_CHARS_MAX {
-                    last.1.push(' ');
-                    last.1
-                        .extend(line.trim().chars().take(PHASE_NAME_CHARS_MAX));
-                    last.1 = last.1.chars().take(PHASE_NAME_CHARS_MAX).collect();
-                }
-            }
+        } else if line.starts_with(char::is_whitespace)
+            && !line.trim().is_empty()
+            && let Some(last) = phases.last_mut()
+            && last.1.chars().count() < PHASE_NAME_CHARS_MAX
+        {
+            last.1.push(' ');
+            last.1
+                .extend(line.trim().chars().take(PHASE_NAME_CHARS_MAX));
+            last.1 = last.1.chars().take(PHASE_NAME_CHARS_MAX).collect();
         }
     }
     phases
@@ -337,10 +336,11 @@ fn parse_outcome(lines: &[&str], list_span: Option<(usize, usize)>) -> OutcomePa
         let mut count = 0usize;
         let mut last_seen = 0usize;
         for (idx, line) in lines.iter().enumerate() {
-            if let Some((start, end)) = list_span {
-                if idx >= start && idx < end {
-                    continue;
-                }
+            if let Some((start, end)) = list_span
+                && idx >= start
+                && idx < end
+            {
+                continue;
             }
             if contains_word(line, class.token()) {
                 count += 1;

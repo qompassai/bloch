@@ -453,9 +453,8 @@ impl FactStore {
     pub fn open(path: &Path) -> Result<FactStore, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    corrupt(&format!("create {}: {e}", parent.display()))
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| corrupt(&format!("create {}: {e}", parent.display())))?;
             }
         }
         let conn = Connection::open(path)
@@ -535,9 +534,7 @@ impl FactStore {
         recorded_epoch: i64,
     ) -> Result<bool, String> {
         if new_seq == old_seq {
-            return Err(invalid(&format!(
-                "fact {new_seq} cannot supersede itself"
-            )));
+            return Err(invalid(&format!("fact {new_seq} cannot supersede itself")));
         }
         let n = self
             .conn
@@ -696,11 +693,7 @@ impl FactStore {
 
     /// Full-text search over indexed record/claim text. Returns
     /// (kind, ref) pairs, best first.
-    pub fn search_text(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<(String, String)>, String> {
+    pub fn search_text(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>, String> {
         let limit = limit.clamp(1, QUERY_LIMIT_MAX);
         // FTS5 MATCH over a phrase-per-token AND: quote each token
         // so caller text can never become FTS syntax.
@@ -982,9 +975,10 @@ impl FactStore {
             ))
             .map_err(|e| corrupt(&format!("generation diff sample prepare: {e}")))?;
         let rows = stmt
-            .query_map(params![repo_entity, from_generation, to_generation], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_map(
+                params![repo_entity, from_generation, to_generation],
+                |row| row.get::<_, String>(0),
+            )
             .map_err(|e| corrupt(&format!("generation diff sample: {e}")))?;
         let mut sample = Vec::new();
         for row in rows {
@@ -1085,9 +1079,10 @@ impl FactStore {
         }
         let claimed = match input.content_label.as_deref() {
             None => None,
-            Some(raw) => Some(ContentLabel::parse(raw).ok_or_else(|| {
-                invalid(&format!("unknown content_label '{raw}' (sfw|nsfw)"))
-            })?),
+            Some(raw) => Some(
+                ContentLabel::parse(raw)
+                    .ok_or_else(|| invalid(&format!("unknown content_label '{raw}' (sfw|nsfw)")))?,
+            ),
         };
         let stamp = decide_content_label(Lane::General, claimed, &input.provenance);
         let label = stamp.content_label;
@@ -1290,10 +1285,7 @@ impl FactStore {
         let mut seq_by_id: HashMap<String, i64> = HashMap::new();
         let mut ambiguous_ids: HashSet<String> = HashSet::new();
         for claim in &claims {
-            let provenance = format!(
-                "{repo}:{rel}:{} (source: {})",
-                claim.line, claim.source
-            );
+            let provenance = format!("{repo}:{rel}:{} (source: {})", claim.line, claim.source);
             let input = FactInput {
                 schema: SCHEMA_MEMORY.to_string(),
                 entity: claim.subject.clone(),
@@ -1351,10 +1343,9 @@ impl FactStore {
                 if ambiguous_ids.contains(target) {
                     continue;
                 }
-                if let (Some(&new_seq), Some(&old_seq)) = (
-                    seq_by_id.get(&claim.id),
-                    seq_by_id.get(target),
-                ) {
+                if let (Some(&new_seq), Some(&old_seq)) =
+                    (seq_by_id.get(&claim.id), seq_by_id.get(target))
+                {
                     if self.supersede(new_seq, old_seq, recorded_epoch)? {
                         counts.links_added += 1;
                     }
@@ -1368,10 +1359,7 @@ impl FactStore {
     /// search (kind `lane_record`, ref = absolute path). Files
     /// over the text bound or not valid UTF-8 are skipped and
     /// counted. Returns (indexed, skipped).
-    pub fn ingest_lane_record_files(
-        &self,
-        records_root: &Path,
-    ) -> Result<(usize, usize), String> {
+    pub fn ingest_lane_record_files(&self, records_root: &Path) -> Result<(usize, usize), String> {
         let agents = records_root.join(".agents").join("memory");
         let home = if agents.is_dir() {
             agents
@@ -1381,9 +1369,7 @@ impl FactStore {
         let mut files: Vec<PathBuf> = Vec::new();
         for entry in walkdir::WalkDir::new(&home).follow_links(false) {
             let entry = entry.map_err(|e| corrupt(&format!("walk records: {e}")))?;
-            if entry.file_type().is_file()
-                && entry.path().extension().is_some_and(|x| x == "md")
-            {
+            if entry.file_type().is_file() && entry.path().extension().is_some_and(|x| x == "md") {
                 files.push(entry.path().to_path_buf());
             }
             if files.len() > RECORD_FILES_MAX {
@@ -1432,18 +1418,18 @@ impl FactStore {
     ) -> Result<IngestCounts, String> {
         let gen_dir = store_root.join(owner).join(repo).join(tree_hash);
         let manifest_path = gen_dir.join("manifest.json");
-        let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|e| {
-            invalid(&format!("read {}: {e}", manifest_path.display()))
-        })?;
-        let manifest: serde_json::Value = serde_json::from_str(&manifest_text).map_err(|e| {
-            invalid(&format!("parse {}: {e}", manifest_path.display()))
-        })?;
+        let manifest_text = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| invalid(&format!("read {}: {e}", manifest_path.display())))?;
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_text)
+            .map_err(|e| invalid(&format!("parse {}: {e}", manifest_path.display())))?;
         let field = |key: &str| -> Option<String> {
-            manifest.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+            manifest
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
         };
-        let mirror_path = field("mirror_path").ok_or_else(|| {
-            invalid(&format!("{} names no mirror_path", manifest_path.display()))
-        })?;
+        let mirror_path = field("mirror_path")
+            .ok_or_else(|| invalid(&format!("{} names no mirror_path", manifest_path.display())))?;
         let commit_hash = field("commit_hash");
         let index_sha256 = field("index_sha256");
         let primary = field("primary_index_file").unwrap_or_else(|| "index.scip".to_string());
@@ -1979,10 +1965,13 @@ impl FactStore {
             // match (the first gate run's System4 miss: the id
             // `fathom-system4-landing-20261215` only partially
             // overlaps the subject, the title contains it).
-            let strength = [match_strength(&key, &name_key(&id)), match_strength(&key, &name_key(&title))]
-                .into_iter()
-                .flatten()
-                .max_by_key(|s| if *s == "strong" { 1 } else { 0 });
+            let strength = [
+                match_strength(&key, &name_key(&id)),
+                match_strength(&key, &name_key(&title)),
+            ]
+            .into_iter()
+            .flatten()
+            .max_by_key(|s| if *s == "strong" { 1 } else { 0 });
             if let Some(strength) = strength {
                 matches.push(DedupMatch {
                     kind: "task".to_string(),
@@ -2094,9 +2083,12 @@ impl FactStore {
         let strong_artefact = matches
             .iter()
             .any(|m| m.strength == "strong" && m.kind == "artefact");
-        let verdict = if strong_states.iter().any(|s| *s == "done") {
+        let verdict = if strong_states.contains(&"done") {
             "done"
-        } else if strong_states.iter().any(|s| *s == "running" || *s == "scheduled") {
+        } else if strong_states
+            .iter()
+            .any(|s| *s == "running" || *s == "scheduled")
+        {
             "in_flight"
         } else if strong_states
             .iter()
@@ -2108,9 +2100,7 @@ impl FactStore {
             // tool / cell for X already exist" — answered
             // plainly: it exists, here is its record.
             "exists"
-        } else if matches.iter().any(|m| m.strength == "strong") {
-            "possible_match"
-        } else if !matches.is_empty() {
+        } else if matches.iter().any(|m| m.strength == "strong") || !matches.is_empty() {
             "possible_match"
         } else {
             "no_match"
@@ -2248,8 +2238,8 @@ pub fn census_skills(
 /// large; nothing is held whole).
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::Digest as _;
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| invalid(&format!("open {}: {e}", path.display())))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| invalid(&format!("open {}: {e}", path.display())))?;
     let mut hasher = sha2::Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -2354,16 +2344,25 @@ pub fn census_fleet_tools(
             "card_state".to_string(),
             if card_present { "present" } else { "missing" }.to_string(),
         ));
-        let in_config = |names: &HashSet<String>| -> bool {
-            names.contains(&member) || names.contains(&short)
-        };
+        let in_config =
+            |names: &HashSet<String>| -> bool { names.contains(&member) || names.contains(&short) };
         attributes.push((
             "config_claude".to_string(),
-            if in_config(&claude_names) { "present" } else { "absent" }.to_string(),
+            if in_config(&claude_names) {
+                "present"
+            } else {
+                "absent"
+            }
+            .to_string(),
         ));
         attributes.push((
             "config_codex".to_string(),
-            if in_config(&codex_names) { "present" } else { "absent" }.to_string(),
+            if in_config(&codex_names) {
+                "present"
+            } else {
+                "absent"
+            }
+            .to_string(),
         ));
         let (anchor, canonical_path) = match &binary {
             Some(path) => (
@@ -2389,7 +2388,12 @@ pub fn census_fleet_tools(
                     let same = sha256_file(&candidate).ok() == anchor;
                     attributes.push((
                         attr.to_string(),
-                        if same { "same_bytes" } else { "different_bytes" }.to_string(),
+                        if same {
+                            "same_bytes"
+                        } else {
+                            "different_bytes"
+                        }
+                        .to_string(),
                     ));
                     if !same {
                         shadow_state = "different_bytes".to_string();
@@ -2402,7 +2406,11 @@ pub fn census_fleet_tools(
         attributes.push(("shadow_state".to_string(), shadow_state));
         out.push(ArtefactInput {
             name: member.clone(),
-            aliases: if short != member { vec![short] } else { Vec::new() },
+            aliases: if short != member {
+                vec![short]
+            } else {
+                Vec::new()
+            },
             kind: "mcp_server".to_string(),
             canonical_path,
             machine: "primo".to_string(),
@@ -2463,7 +2471,10 @@ pub fn census_wannier(
                     .map(|(_, v)| v.clone())
             };
             let path = get("path").ok_or_else(|| {
-                invalid(&format!("catalogue.yml entry without a path in {}", catalogue_yml.display()))
+                invalid(&format!(
+                    "catalogue.yml entry without a path in {}",
+                    catalogue_yml.display()
+                ))
             })?;
             let name = Path::new(&path)
                 .file_name()
@@ -2484,9 +2495,7 @@ pub fn census_wannier(
                 name,
                 aliases: Vec::new(),
                 kind: "wannier_cell".to_string(),
-                canonical_path: Some(
-                    catalogue_dir.join(&path).to_string_lossy().to_string(),
-                ),
+                canonical_path: Some(catalogue_dir.join(&path).to_string_lossy().to_string()),
                 machine: "primo".to_string(),
                 state: "enrolled".to_string(),
                 anchor: get("freeze"),
@@ -2551,10 +2560,7 @@ pub fn census_wannier(
         .map_err(|e| invalid(&format!("read catalogue {}: {e}", catalogue_dir.display())))?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_dir()
-                || p.extension().is_some_and(|x| x == "json" || x == "toml")
-        })
+        .filter(|p| p.is_dir() || p.extension().is_some_and(|x| x == "json" || x == "toml"))
         .collect();
     paths.sort();
     for path in paths {
@@ -2638,9 +2644,7 @@ pub fn census_boudoir(
                 "boudoir_entry".to_string()
             },
             canonical_path: json_str(entry, "path").map(|p| match &base {
-                Some(b) if !Path::new(&p).is_absolute() => {
-                    b.join(&p).to_string_lossy().to_string()
-                }
+                Some(b) if !Path::new(&p).is_absolute() => b.join(&p).to_string_lossy().to_string(),
                 _ => p,
             }),
             machine: "primo".to_string(),
@@ -2667,10 +2671,8 @@ mod tests {
 
     fn tmp_store(name: &str) -> (PathBuf, FactStore) {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "bloch-facts-{}-{n}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bloch-facts-{}-{n}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = FactStore::open(&dir.join("facts.sqlite")).unwrap();
         (dir, store)
@@ -2691,8 +2693,14 @@ mod tests {
 
     #[test]
     fn name_key_normalises() {
-        assert_eq!(name_key("Hypnosis Knight-Princess"), "hypnosis-knight-princess");
-        assert_eq!(name_key("hypnosis_knight  princess"), "hypnosis-knight-princess");
+        assert_eq!(
+            name_key("Hypnosis Knight-Princess"),
+            "hypnosis-knight-princess"
+        );
+        assert_eq!(
+            name_key("hypnosis_knight  princess"),
+            "hypnosis-knight-princess"
+        );
         assert_eq!(name_key("PURE-ONYX"), "pure-onyx");
         assert_eq!(name_key("  --x--  "), "x");
     }
@@ -2702,7 +2710,10 @@ mod tests {
         let (_dir, store) = tmp_store("idem");
         let a = fact("task:x", "state", "running");
         assert!(store.append(&a, 100).unwrap().is_some());
-        assert!(store.append(&a, 101).unwrap().is_none(), "dedupe: no second row");
+        assert!(
+            store.append(&a, 101).unwrap().is_none(),
+            "dedupe: no second row"
+        );
         let old_seq = store.seq_of(&a).unwrap().unwrap();
         let b = fact("task:x", "state", "done");
         let new_seq = store.append(&b, 102).unwrap().unwrap();
@@ -2790,7 +2801,9 @@ mod tests {
         let hit = store.dedup("System4 rung", false).unwrap();
         assert_eq!(hit.verdict, "done");
         assert!(hit.matches.iter().any(|m| m.kind == "task"));
-        let miss = store.dedup("underwater basket weaving calibration", false).unwrap();
+        let miss = store
+            .dedup("underwater basket weaving calibration", false)
+            .unwrap();
         assert_eq!(miss.verdict, "no_match");
         assert!(miss.matches.is_empty());
     }
@@ -2870,13 +2883,19 @@ mod tests {
             .index_text("lane_record", "/r/a.md", "the quick brown fox")
             .unwrap();
         let hits = store.search_text("quick fox", 10).unwrap();
-        assert_eq!(hits, vec![("lane_record".to_string(), "/r/a.md".to_string())]);
+        assert_eq!(
+            hits,
+            vec![("lane_record".to_string(), "/r/a.md".to_string())]
+        );
     }
 
     #[test]
     fn generation_diff_arithmetic() {
         let (_dir, store) = tmp_store("diff");
-        for (gen, syms) in [("g1", vec!["a", "b", "c"]), ("g2", vec!["b", "c", "d", "e"])] {
+        for (gen, syms) in [
+            ("g1", vec!["a", "b", "c"]),
+            ("g2", vec!["b", "c", "d", "e"]),
+        ] {
             for sym in syms {
                 let mut f = fact("repo:o/r", "defines", sym);
                 f.generation = Some(gen.to_string());

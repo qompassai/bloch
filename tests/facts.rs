@@ -16,7 +16,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn tmp_db(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("bloch-facts-it-{}-{n}-{name}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("bloch-facts-it-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("facts.sqlite")
 }
@@ -42,15 +43,36 @@ fn resolve_round_trip_and_state_change_is_history() {
     let db = tmp_db("resolve");
     let store = FactStore::open(&db).unwrap();
     store
-        .transact(|s| s.ingest_artefact(&artefact("record_seal_check", "present", Some("/opt/x/record_seal_check")), 100))
+        .transact(|s| {
+            s.ingest_artefact(
+                &artefact(
+                    "record_seal_check",
+                    "present",
+                    Some("/opt/x/record_seal_check"),
+                ),
+                100,
+            )
+        })
         .unwrap();
     let a = store.resolve("Record Seal Check", false).unwrap();
     assert_eq!(a.status, "resolved");
-    assert_eq!(a.canonical_path.as_deref(), Some("/opt/x/record_seal_check"));
+    assert_eq!(
+        a.canonical_path.as_deref(),
+        Some("/opt/x/record_seal_check")
+    );
     // A state change appends + supersedes; the current view moves,
     // the log keeps both.
     store
-        .transact(|s| s.ingest_artefact(&artefact("record_seal_check", "moved", Some("/opt/y/record_seal_check")), 200))
+        .transact(|s| {
+            s.ingest_artefact(
+                &artefact(
+                    "record_seal_check",
+                    "moved",
+                    Some("/opt/y/record_seal_check"),
+                ),
+                200,
+            )
+        })
         .unwrap();
     let b = store.resolve("record_seal_check", false).unwrap();
     assert_eq!(b.state.as_deref(), Some("moved"));

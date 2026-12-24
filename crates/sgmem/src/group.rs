@@ -157,7 +157,7 @@ pub fn group_signatures(items: &[(Signature, OutcomeParse)]) -> Grouping {
 /// The exact membership of one group (the state-path query).
 /// Returns an empty vec for an unpopulated key — an empty group is
 /// a stated result, not an error.
-pub fn query_group<'a>(grouping: &'a Grouping, key: GroupKey) -> Vec<&'a str> {
+pub fn query_group(grouping: &Grouping, key: GroupKey) -> Vec<&str> {
     match grouping.groups.get(&key) {
         Some(members) => members.iter().map(String::as_str).collect(),
         None => Vec::new(),

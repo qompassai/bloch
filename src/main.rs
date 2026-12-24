@@ -11,7 +11,7 @@ use bloch::{
 use clap::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "bloch")]
@@ -717,7 +717,7 @@ fn run_mailbox(
 /// Run one `facts` operation. Ingests run inside ONE
 /// transaction (a refused ingest writes nothing); reads are
 /// single queries. All output is JSON on stdout.
-fn run_facts(db: &PathBuf, op: &FactOp) -> std::result::Result<serde_json::Value, String> {
+fn run_facts(db: &Path, op: &FactOp) -> std::result::Result<serde_json::Value, String> {
     use bloch::facts::*;
     let store = FactStore::open(db)?;
     let now = bloch::roadmap::now_epoch();
@@ -875,7 +875,9 @@ fn run_facts(db: &PathBuf, op: &FactOp) -> std::result::Result<serde_json::Value
                 generation: generation.clone(),
             };
             let facts = store.query_facts(&filter, !history, *all, (*limit).clamp(1, 200))?;
-            Ok(serde_json::json!({ "count": facts.len(), "facts": serde_json::to_value(&facts).map_err(|e| format!("serialise: {e}"))? }))
+            Ok(
+                serde_json::json!({ "count": facts.len(), "facts": serde_json::to_value(&facts).map_err(|e| format!("serialise: {e}"))? }),
+            )
         }
         FactOp::Diff { entity, from, to } => {
             let diff = store.diff_generations(entity, from, to)?;
@@ -1258,9 +1260,7 @@ fn serve_config_path(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
 
 /// Load the serve config file when one exists. A missing file
 /// is not an error; a malformed file is.
-fn load_serve_file_config(
-    explicit: Option<&std::path::Path>,
-) -> Result<ServeFileConfig, String> {
+fn load_serve_file_config(explicit: Option<&std::path::Path>) -> Result<ServeFileConfig, String> {
     let Some(path) = serve_config_path(explicit) else {
         return Ok(ServeFileConfig::default());
     };
@@ -2067,9 +2067,7 @@ fn main() {
             Some(raw) => match bloch::server::Profile::parse(raw) {
                 Some(parsed) => parsed,
                 None => {
-                    eprintln!(
-                        "bloch: error: unknown profile '{raw}' (expected 'core' or 'full')"
-                    );
+                    eprintln!("bloch: error: unknown profile '{raw}' (expected 'core' or 'full')");
                     std::process::exit(1);
                 }
             },

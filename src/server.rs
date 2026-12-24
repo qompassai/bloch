@@ -162,6 +162,62 @@ pub fn parse_policy(text: &str) -> AppaPolicy {
     policy
 }
 
+/// Served tool-surface profile (core split, 2026-12-23): the
+/// compiled default is `Core` -- the everyday fleet-memory path
+/// (the seven memory tools plus the two tracker tools) inside the
+/// 2,500-token Tiger Style budget at 2,420 tokens on the diet
+/// lane's instrument. `Full` serves the complete 29-tool surface.
+/// The profile selects which tools the wire surface lists and
+/// answers; domain dispatch (`McpServer::call_tool`) is
+/// profile-blind, so a tool's behaviour cannot drift between
+/// profiles -- filtering removes whole tools, it never edits one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+    #[default]
+    Core,
+    Full,
+}
+
+impl Profile {
+    /// The core tool names, in served (definition) order.
+    pub const CORE_TOOLS: [&str; 9] = [
+        "memory_search",
+        "memory_get",
+        "memory_claims",
+        "memory_explain",
+        "memory_status",
+        "memory_propose",
+        "memory_promote",
+        "tracker_state",
+        "tracker_rollup",
+    ];
+
+    /// Parse the `--profile` / config-file spelling.
+    pub fn parse(raw: &str) -> Option<Profile> {
+        match raw {
+            "core" => Some(Profile::Core),
+            "full" => Some(Profile::Full),
+            _ => None,
+        }
+    }
+
+    /// The spelling `--profile` and the config file accept.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Profile::Core => "core",
+            Profile::Full => "full",
+        }
+    }
+
+    /// Whether this profile's served surface includes `name`.
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            Profile::Full => true,
+            Profile::Core => Profile::CORE_TOOLS.contains(&name),
+        }
+    }
+}
+
 /// Server configuration: the registered repo roots plus optional
 /// policy / ideas-register / board files.
 #[derive(Debug, Clone)]
@@ -201,6 +257,11 @@ pub struct ServerConfig {
     pub facts_path: Option<PathBuf>,
     /// Registered repo roots.
     pub roots: Vec<PathBuf>,
+    /// Served tool-surface profile (see [`Profile`]): which tools
+    /// the wire surface lists and answers. The serve path resolves
+    /// it flag > config file > compiled default (`Core`); direct
+    /// constructors name it explicitly.
+    pub profile: Profile,
     /// Signet identity arm for `memory_promote` (bloch x signet
     /// integration, 2026-12-02): pinned CA + signetd socket +
     /// Owner-tap switch (tap scoped to cross-lane and
@@ -1402,6 +1463,14 @@ mod tools {
 
 /// The 21 tool definitions with full schemas and MCP annotations.
 pub fn tool_definitions() -> serde_json::Value {
+    tool_definitions_for(Profile::Full)
+}
+
+/// The served tool definitions for one [`Profile`]: the full
+/// declared surface, filtered to the profile's membership. Every
+/// retained tool object is byte-identical to its full-surface
+/// form (the semantic-identity contract of the core split).
+pub fn tool_definitions_for(profile: Profile) -> serde_json::Value {
     let mut definitions = tools::Tool::definitions();
     // MCP Apps (SEP-1865): `tracker_rollup` is the rollup board's
     // primary backing tool, so its definition carries the tool-to-UI
@@ -1419,6 +1488,11 @@ pub fn tool_definitions() -> serde_json::Value {
                 }
             }
         }
+    }
+    if let Some(tools) = definitions.as_array_mut() {
+        tools.retain(|tool| {
+            profile.includes(tool.get("name").and_then(|n| n.as_str()).unwrap_or(""))
+        });
     }
     definitions
 }
@@ -3251,14 +3325,17 @@ fn evidence_resolves(root: &Path, evidence: &str) -> bool {
 pub struct BlochHandler {
     server: Arc<Mutex<McpServer>>,
     tools: std::result::Result<Vec<Tool>, String>,
+    profile: Profile,
 }
 
 impl BlochHandler {
     /// Wrap a built domain server for SDK serving.
     pub fn new(server: McpServer) -> BlochHandler {
+        let profile = server.config.profile;
         BlochHandler {
             server: Arc::new(Mutex::new(server)),
-            tools: rmcp_tools(),
+            tools: rmcp_tools(profile),
+            profile,
         }
     }
 }
@@ -3268,8 +3345,8 @@ impl BlochHandler {
 /// from [`tool_definitions`]. Conversion failure is a build-time
 /// class bug (the definitions are compiled in), surfaced as an
 /// internal error, never a silent drop.
-fn rmcp_tools() -> std::result::Result<Vec<Tool>, String> {
-    let definitions = tool_definitions();
+fn rmcp_tools(profile: Profile) -> std::result::Result<Vec<Tool>, String> {
+    let definitions = tool_definitions_for(profile);
     let mut tools = Vec::new();
     for def in definitions.as_array().cloned().unwrap_or_default() {
         let mut tool: Tool =
@@ -3426,6 +3503,13 @@ impl ServerHandler for BlochHandler {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        // Profile gate: a tool outside the served profile refuses
+        // with the same typed refusal an unknown tool earns -- the
+        // listed surface and the callable surface are one surface.
+        if !self.profile.includes(&request.name) {
+            let msg = String::from(McpRefusal::UnknownTool(request.name.to_string()));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
+        }
         let args = request
             .arguments
             .map(serde_json::Value::Object)
@@ -3667,6 +3751,7 @@ mod tests {
         let policy_path = fx.base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
@@ -3868,8 +3953,88 @@ mod tests {
         // same tools, same order, same schemas and annotations
         // under canonical comparison. This is the in-suite half of
         // the migration parity gate (the wire half is the probe).
-        let served = serde_json::to_value(rmcp_tools().unwrap()).unwrap();
+        let served = serde_json::to_value(rmcp_tools(Profile::Full).unwrap()).unwrap();
         assert_eq!(canonical(&served), canonical(&tool_definitions()));
+    }
+
+    #[test]
+    fn profile_parse_and_membership() {
+        assert_eq!(Profile::parse("core"), Some(Profile::Core));
+        assert_eq!(Profile::parse("full"), Some(Profile::Full));
+        assert_eq!(Profile::parse("bogus"), None);
+        assert_eq!(Profile::default(), Profile::Core);
+        assert!(Profile::Full.includes("seat_census"));
+        assert!(Profile::Core.includes("memory_search"));
+        assert!(Profile::Core.includes("tracker_rollup"));
+        assert!(!Profile::Core.includes("seat_census"));
+        assert!(!Profile::Core.includes("outcome_record"));
+        assert!(!Profile::Core.includes("no_such_tool"));
+    }
+
+    #[test]
+    fn core_profile_is_a_byte_identical_subset_of_full() {
+        // Semantic identity of the split: every core tool object is
+        // the full-surface object, unchanged -- filtering removes
+        // whole tools only.
+        let full = tool_definitions();
+        let core = tool_definitions_for(Profile::Core);
+        let core = core.as_array().unwrap();
+        assert_eq!(core.len(), Profile::CORE_TOOLS.len());
+        let names: Vec<&str> = core.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, Profile::CORE_TOOLS);
+        for tool in core {
+            let twin = full
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool["name"])
+                .expect("core tool exists in full surface");
+            assert_eq!(canonical(tool), canonical(twin), "tool {}", tool["name"]);
+        }
+        // The served (rmcp-converted) core surface is the core
+        // definitions, exactly -- the wire cannot drift either.
+        let served = serde_json::to_value(rmcp_tools(Profile::Core).unwrap()).unwrap();
+        assert_eq!(
+            canonical(&served),
+            canonical(&tool_definitions_for(Profile::Core))
+        );
+    }
+
+    #[test]
+    fn core_profile_payload_stays_within_budget() {
+        // Budget test (fathom pattern): pins the achieved core size
+        // so the split cannot silently regrow. Instrument of record
+        // (diet lane, cl100k_base over json.dumps(tools) of the
+        // served array): budget 2,500 tok; full surface 7,177 tok;
+        // core 2,420 tok. Rust cannot run that instrument in-tree,
+        // so this test pins its two Rust-side proxies -- compact
+        // serialized bytes and total description characters --
+        // measured on the rmcp-served core surface at landing:
+        // bytes 9,094 (definitions form), desc chars 4,521.
+        let served = serde_json::to_value(rmcp_tools(Profile::Core).unwrap()).unwrap();
+        let tools = served.as_array().unwrap();
+        assert_eq!(tools.len(), 9);
+        let bytes = serde_json::to_string(&served).unwrap().len();
+        assert!(bytes <= 9_600, "core payload bytes {bytes} over cap 9600");
+        fn desc_chars(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Object(map) => map
+                    .iter()
+                    .map(|(k, v)| {
+                        if k == "description" {
+                            v.as_str().map_or(0, |s| s.chars().count())
+                        } else {
+                            desc_chars(v)
+                        }
+                    })
+                    .sum(),
+                serde_json::Value::Array(items) => items.iter().map(desc_chars).sum(),
+                _ => 0,
+            }
+        }
+        let chars = desc_chars(&served);
+        assert!(chars <= 4_800, "core description chars {chars} over cap 4800");
+        eprintln!("core payload: {bytes} bytes, {chars} description chars");
     }
 
     #[test]
@@ -4094,6 +4259,7 @@ mod tests {
         let fx = fixture();
         write_claims(&fx.repo_a, &["{\"id\": 7}".to_string()]);
         let cfg = ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: None,
@@ -4172,6 +4338,7 @@ mod tests {
         let policy_path = fx.base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
@@ -4191,6 +4358,7 @@ mod tests {
         let policy_path = fx.base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
@@ -4291,6 +4459,7 @@ mod tests {
         let fx = fixture();
         let store = fx.base.join("chunk-store");
         let cfg = |dir: &Path| ServerConfig {
+            profile: Profile::Full,
             board_path: None,
             ideas_path: None,
             index_dir: Some(dir.to_path_buf()),
@@ -4710,6 +4879,7 @@ mod tests {
         let policy_path = base.join("appa.toml");
         fs::write(&policy_path, policy_text()).unwrap();
         McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: None,
@@ -5105,6 +5275,7 @@ mod tests {
         )
         .unwrap();
         McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),
@@ -5569,6 +5740,7 @@ evidence: cap control fixture
         );
         fs::write(mem.join("lessons.md"), &body).unwrap();
         let mut srv = McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: None,
@@ -5757,6 +5929,7 @@ evidence: cap control fixture
 
     fn server_with_leases(fx: &Fixture, leases: &PathBuf) -> McpServer {
         McpServer::new(ServerConfig {
+            profile: Profile::Full,
             index_dir: None,
             board_path: None,
             ideas_path: Some(fx.ideas.clone()),

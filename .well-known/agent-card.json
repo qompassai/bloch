@@ -5,8 +5,8 @@
         "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
         "params": {
           "generatedFrom": {
-            "date": "2026-12-16",
-            "generator": "gunsmith 0.13.0",
+            "date": "2026-12-23",
+            "generator": "gunsmith 0.15.0",
             "sourceCommit": "8f746ef"
           },
           "implementation": "rmcp",
@@ -21,17 +21,6 @@
           },
           "registryName": "ai.qompass/bloch",
           "tools": [
-            "artefact_resolve",
-            "editrecord_add",
-            "editrecord_list",
-            "editrecord_match",
-            "editrecord_remove",
-            "editrecord_replace",
-            "fact_query",
-            "idea_lookup",
-            "idea_register",
-            "lessons_lineage",
-            "lessons_search",
             "memory_claims",
             "memory_explain",
             "memory_get",
@@ -39,17 +28,8 @@
             "memory_propose",
             "memory_search",
             "memory_status",
-            "outcome_list",
-            "outcome_record",
-            "roadmap_rollup",
-            "roadmap_state",
-            "seat_census",
-            "seat_close",
-            "seat_overlap",
-            "seat_register",
             "tracker_rollup",
-            "tracker_state",
-            "work_dedup"
+            "tracker_state"
           ]
         },
         "required": false,
@@ -82,15 +62,7 @@
       ]
     },
     {
-      "description": "Search the lessons corpus, trace a lesson's lineage, and look up or register ideas in the estate's idea register (idea_lookup, idea_register, lessons_lineage, lessons_search).",
-      "id": "lessons-and-ideas",
-      "name": "Lessons and ideas",
-      "tags": [
-        "mcp"
-      ]
-    },
-    {
-      "description": "Tracker and roadmap state with rollups — the estate's progress records in queryable form (roadmap_rollup, roadmap_state, tracker_rollup, tracker_state).",
+      "description": "Tracker and roadmap state with rollups — the estate's progress records in queryable form (tracker_rollup, tracker_state).",
       "id": "trackers-and-roadmaps",
       "name": "Trackers and roadmaps",
       "tags": [
@@ -98,31 +70,7 @@
       ]
     },
     {
-      "description": "Record and list skill-outcome records; an outcome record requires a result, and unclassified records are refused at intake (outcome_list, outcome_record).",
-      "id": "outcome-ledger",
-      "name": "Outcome ledger",
-      "tags": [
-        "mcp"
-      ]
-    },
-    {
-      "description": "Governed, model-facing fact records with verbatim-subject match for storey-1 injection; labels are decided at write and nsfw-labelled records are refused (editrecord_add, editrecord_list, editrecord_match, editrecord_remove, editrecord_replace).",
-      "id": "edit-records",
-      "name": "Edit records",
-      "tags": [
-        "mcp"
-      ]
-    },
-    {
-      "description": "memory_claims: Read; memory_explain: Read; memory_status: Read; seat_census: Read; seat_close: Write; seat_overlap: Read; seat_register: Write (memory_claims, memory_explain, memory_status, seat_census, seat_close, seat_overlap, seat_register).",
-      "id": "bloch-surface",
-      "name": "bloch surface",
-      "tags": [
-        "mcp"
-      ]
-    },
-    {
-      "description": "artefact_resolve: Read; fact_query: Read; work_dedup: Read (artefact_resolve, fact_query, work_dedup).",
+      "description": "memory_claims: Read; memory_explain: Read; memory_status: Read; seat_census: Read; seat_close: Write; seat_overlap: Read; seat_register: Write (memory_claims, memory_explain, memory_status).",
       "id": "bloch-surface",
       "name": "bloch surface",
       "tags": [
@@ -137,5 +85,5 @@
       "url": "/opt/bloch/bin/bloch"
     }
   ],
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

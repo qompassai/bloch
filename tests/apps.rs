@@ -99,6 +99,7 @@ fn build_fleet(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 
 fn fixture_config(repo_a: &Path, repo_b: &Path, outcomes: &Path) -> ServerConfig {
     ServerConfig {
+        profile: bloch::server::Profile::Full,
         index_dir: None,
         board_path: None,
         edit_records_path: None,
@@ -143,8 +144,13 @@ struct Session {
 }
 
 fn spawn_server(repo_a: &Path, repo_b: &Path, outcomes: &Path) -> Session {
+    // This suite drives the full surface (outcome_record writes
+    // the fixture outcomes the board renders), so it arms the
+    // full profile explicitly -- the compiled default is core.
     let mut child = Command::new(env!("CARGO_BIN_EXE_bloch"))
         .arg("serve")
+        .arg("--profile")
+        .arg("full")
         .arg("--root")
         .arg(repo_a)
         .arg("--root")

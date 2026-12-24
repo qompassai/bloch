@@ -213,7 +213,8 @@ fn tools_list_requires_modern_meta() {
         frame["error"]["data"]["supported"],
         serde_json::json!(["2026-07-28"])
     );
-    // Modern _meta: the full 26-tool surface, in definition order.
+    // Modern _meta: the served surface, in definition order.
+    // Bare serve is the compiled core profile (9 tools).
     let modern = format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{META}}}}}"#);
     let frames = srv.exchange(&[modern], 1);
     let tools = by_id(&frames, 2)["result"]["tools"]
@@ -233,26 +234,6 @@ fn tools_list_requires_modern_meta() {
             "memory_promote",
             "tracker_state",
             "tracker_rollup",
-            "idea_lookup",
-            "idea_register",
-            "lessons_search",
-            "lessons_lineage",
-            "roadmap_state",
-            "roadmap_rollup",
-            "outcome_record",
-            "outcome_list",
-            "editrecord_add",
-            "editrecord_replace",
-            "editrecord_remove",
-            "editrecord_list",
-            "editrecord_match",
-            "seat_register",
-            "seat_close",
-            "seat_census",
-            "seat_overlap",
-            "artefact_resolve",
-            "fact_query",
-            "work_dedup"
         ]
     );
     srv.shutdown();
@@ -391,7 +372,7 @@ fn serve_facts_come_from_the_xdg_config_file() {
     std::fs::write(
         &config,
         format!(
-            "roots = [{}]\nfacts = {}\n",
+            "roots = [{}]\nfacts = {}\nprofile = \"full\"\n",
             serde_json::to_string(&root.to_string_lossy()).expect("quote root"),
             serde_json::to_string(&db.to_string_lossy()).expect("quote db"),
         ),

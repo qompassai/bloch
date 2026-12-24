@@ -142,6 +142,13 @@ enum Command {
         /// store's only writer.
         #[arg(long)]
         facts: Option<PathBuf>,
+        /// Tool surface profile: `core` (the compiled default --
+        /// memory + tracker tools, inside the 2,500-token budget)
+        /// or `full` (all 29 tools). The serve config file's
+        /// `profile` key names the default when the flag is absent;
+        /// the flag wins.
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Edit-record store operations (NEW-1, storey 1): governed,
     /// model-facing fact records — the CLI face of the editrecord_*
@@ -1195,6 +1202,7 @@ fn embedded_manifest() -> serde_json::Result<serde_json::Value> {
 /// the CLI and the serve path share one ledger.
 fn memory_status_server(root: &std::path::Path) -> bloch::server::McpServer {
     let config = bloch::server::ServerConfig {
+        profile: bloch::server::Profile::Full,
         board_path: None,
         ideas_path: None,
         index_dir: bloch::index::default_store_dir(),
@@ -1231,6 +1239,7 @@ struct ServeFileConfig {
     edit_records: Option<PathBuf>,
     seats: Option<PathBuf>,
     facts: Option<PathBuf>,
+    profile: Option<String>,
 }
 
 /// Where the serve config file lives: an explicit `--config`
@@ -2016,6 +2025,7 @@ fn main() {
         seats,
         config,
         facts,
+        profile,
     }) = &args.command
     {
         // XDG config file (Owner ruling 2026-12-15): serve
@@ -2049,6 +2059,22 @@ fn main() {
         let edit_records = edit_records.clone().or_else(|| file.edit_records.clone());
         let seats = seats.clone().or_else(|| file.seats.clone());
         let facts = resolve_facts_db(facts.as_deref(), file.facts.as_deref());
+        // Profile resolution: flag > config file > compiled
+        // default (core). An unknown spelling is a startup error,
+        // never a silent fallback to either surface.
+        let profile_raw: Option<String> = profile.clone().or_else(|| file.profile.clone());
+        let profile = match profile_raw.as_deref() {
+            Some(raw) => match bloch::server::Profile::parse(raw) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln!(
+                        "bloch: error: unknown profile '{raw}' (expected 'core' or 'full')"
+                    );
+                    std::process::exit(1);
+                }
+            },
+            None => bloch::server::Profile::Core,
+        };
         // Signet identity arm (bloch x signet integration,
         // 2026-12-02): configured by environment only
         // (BLOCH_SIGNET_CA_PUBLIC_HEX / BLOCH_SIGNETD_SOCKET /
@@ -2062,6 +2088,7 @@ fn main() {
             }
         };
         let config = bloch::server::ServerConfig {
+            profile,
             board_path: board.clone(),
             ideas_path: ideas.clone(),
             leases_path: leases.clone(),
@@ -2512,7 +2539,7 @@ mod xdg_config_tests {
     #[test]
     fn serve_file_config_parses_and_refuses_unknown_keys() {
         let cfg: ServeFileConfig = toml::from_str(
-            "roots = [\"/a\", \"/b\"]\nboard = \"/x/TRACKER.md\"\nseats = \"/x/seats.json\"\nfacts = \"/x/facts.sqlite\"\n",
+            "roots = [\"/a\", \"/b\"]\nboard = \"/x/TRACKER.md\"\nseats = \"/x/seats.json\"\nfacts = \"/x/facts.sqlite\"\nprofile = \"full\"\n",
         )
         .expect("parse");
         assert_eq!(cfg.roots.len(), 2);
@@ -2524,6 +2551,7 @@ mod xdg_config_tests {
             cfg.facts.as_deref(),
             Some(std::path::Path::new("/x/facts.sqlite"))
         );
+        assert_eq!(cfg.profile.as_deref(), Some("full"));
         assert!(toml::from_str::<ServeFileConfig>("bogus = 1\n").is_err());
         // The signet tap code has no file key by design.
         assert!(toml::from_str::<ServeFileConfig>("signet_owner_tap_code = \"x\"\n").is_err());

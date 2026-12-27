@@ -3,9 +3,9 @@
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "ai.qompass/bloch/generated-from": {
-        "date": "2026-12-24",
+        "date": "2026-12-27",
         "generator": "gunsmith 0.16.0",
-        "sourceCommit": "44a4daa"
+        "sourceCommit": "68c372a"
       },
       "ai.qompass/identity": {
         "about": "https://qompass.ai/about",
